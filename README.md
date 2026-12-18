@@ -1,16 +1,114 @@
 # RaceRPC（飞驿）
 
-RaceRPC 是支持 Java、Go、Node.js 和 Python 的 RPC 框架。四端通过 RACE 原生协议互通。本地调试先启动 `ProviderApplication`（RACE，默认端口 `18888`），再启动 `ConsumerApplication`，访问 `http://127.0.0.1:18889/hello?name=Lin` 即可完成一次调用。
+RaceRPC 是一个以自研二进制协议 **RACE** 为核心的跨语言 RPC 框架。Java、Go、Node.js 和 Python 都可以作为客户端或服务端，通过 TCP 长连接调用同一份 Protobuf 契约。已有标准 gRPC 或 Thrift 客户端的团队，也可以在 Java Provider 上为同一份业务实现开放对应的协议端口。
 
-| SDK | 接入入口 |
+## 快速开始
+
+**用 Spring Boot 跑通一次 Hello 调用。** 示例使用 Spring Boot 2.7.18。按 JDK 8 运行时，将 Maven 和 IDE 的项目 JDK 都设为 8，可用 `mvn -version` 和 `java -version` 核对。按 Maven 多模块项目导入根目录的 `pom.xml`，在仓库根目录执行 `mvn -pl racerpc-example -am compile` 生成示例用的 Protobuf 类，然后刷新 Maven 项目。
+
+1. 运行 [ProviderApplication](racerpc-example/src/main/java/com/jd/middleware/rpc/example/provider/ProviderApplication.java)。默认加载 `provider` 配置，在 **18888** 监听 RACE，发布 `HelloService` 和 `EchoService`。
+2. 运行 [ConsumerApplication](racerpc-example/src/main/java/com/jd/middleware/rpc/example/consumer/ConsumerApplication.java)。默认加载 `consumer` 配置，启动时先调用一次 Provider，并在本机 **18889** 提供 HTTP 入口。
+3. 在终端执行下面的命令。请求先到 Consumer 的 HTTP 接口，再通过 RACE 长连接调用 Provider 的 `HelloService.sayHello`。
+
+```sh
+curl 'http://127.0.0.1:18889/hello?name=Lin'
+```
+
+预期响应为 `{"message":"hello, Lin (from racerpc-provider)"}`。Provider 的 `rpc.transport.port` 决定 RPC 监听端口，Consumer 的 `server.port` 决定 HTTP 端口。如果要改 RPC 端口，给两个进程设置相同的 `DEMO_PROVIDER_PORT`。HTTP 端口可单独用 `DEMO_CONSUMER_PORT` 调整。示例使用进程内的 `StaticRegistry`，Consumer 启动时自行写入 Provider 的本机地址。[Provider 配置](racerpc-example/src/main/resources/application-provider.yml) · [Consumer 配置](racerpc-example/src/main/resources/application-consumer.yml)
+
+**用命令行跑 Protobuf Echo。** 在仓库根目录执行下列命令。这个示例直接通过 RACE 调用 `EchoService.echo`，使用同一个 18888 端口。如果前面启动的 Hello Provider 仍在运行，构建后跳过第二行即可。
+
+```sh
+bash racerpc-example/echo.sh build
+bash racerpc-example/echo.sh provider   # 终端一，等待 READY 18888
+bash racerpc-example/echo.sh client     # 终端二，预期 OK hello|java-server
+```
+
+## 一次 RACE 调用如何往返
+
+以两个并发的 `sayHello` 请求为例，它们可以共用一条 TCP 连接，即使服务端先完成第二个请求，调用方也能分别拿到自己的结果。
+
+1. **选实例、选连接。** Java Consumer 代理根据 `group/接口全名:version` 找到服务，按传输协议筛选端点，再由负载均衡选择实例。也可以直接给 `RpcClient` 传入目标地址。客户端按目标地址复用连接，给每个请求分配 `requestId`，在该连接的待响应表中记录对应的 Future。
+2. **编码、发送。** 序列化器把方法名、参数等调用信息编码到正文。RACE 编码器按固定顺序写入帧头、正文和附件，Java 原生传输由 Netty 写入 TCP 连接。跨语言调用使用 Protobuf 信封，其中包含服务键、方法名、参数类型名和参数字节。[跨语言信封定义](racerpc-protocol/src/main/proto/rpc/wire.proto)
+3. **接收、执行。** Java Provider 的解码器凑齐一帧后，入站 Handler 把当前 Channel 的回写函数绑定到请求。普通请求通过准入检查后进入业务线程池，服务端根据服务键和方法调用已发布的实现。
+4. **沿原连接返回。** 服务端创建独立的响应帧，带上原请求的 `requestId` 和回写函数。客户端从收到响应的连接取出对应的 Future，交付返回值或 RPC 异常。不同客户端可以使用相同的 `requestId`。[入站连接绑定](racerpc-transport-native/src/main/java/com/jd/middleware/rpc/transport/nativec/ServerFrameHandler.java) · [客户端请求匹配](racerpc-java/src/main/java/com/jd/middleware/rpc/core/RpcClient.java)
+
+### 帧、序列化和流式调用
+
+| 能力 | 实现与使用方式 |
 | --- | --- |
-| Java | Maven 坐标 `com.jd.middleware:racerpc-java`，Spring Boot 项目可引入 `com.jd.middleware:racerpc-spring-boot-starter` |
-| Go | Go 模块 `github.com/jd-middleware/racerpc-go`，客户端包为 `github.com/jd-middleware/racerpc-go/client` |
-| Node.js | 在本地安装 `npm install ./racerpc-node`，通过 `require('racerpc-node')` 使用 `Client` 和 `Server` |
-| Python | 在虚拟环境中运行 `python -m pip install ./racerpc-python`，通过 `from racerpc.client import Client` 使用客户端 |
+| 帧格式与边界 | RACE v1 采用大端编码和 34 字节定长头。头内含魔数 `RACE`、版本、帧类型、序列化与压缩标识、一致性标识、保留位、`streamId`、`requestId`、序号及正文和附件长度。Java 编解码器限制单帧正文 **10 MiB**、附件 **64 KiB**。合法半包等待后续字节，非法长度、版本或魔数触发协议错误。 |
+| 序列化选择 | Java Consumer 默认 `HESSIAN2`，可以通过 `rpc.serialize.type` 选择 `PROTOBUF` 或 `JSON`。Java Provider 按每一帧的 `serializeType` 解码，默认接收三种格式，可用 `rpc.serialize.allowed-types` 限定。四语言互通采用 `PROTOBUF`，双方使用同一份业务 `.proto`，Java 端在 `TypeRegistry` 登记消息类型。 |
+| 调用形态 | 四端均提供一问一答（unary）。Java 提供 `exportStream` 和 `invokeStream` 支持服务端流。Go、Node.js 和 Python 还提供双向流 API，调用方可以连续发送消息并单独关闭发送方向。RACE 用 `streamId` 关联同一条连接上的流，使用 OPEN、DATA、CLOSE、RST 帧表达流的生命周期。 |
+| 长连接与心跳 | 四端原生客户端默认在读空闲 **30 秒**后发 PING，等待同一连接上匹配的 PONG，默认 **5 秒**超时。服务端在传输层应答。Java 可通过 `rpc.transport.heartbeat-interval-millis` 和 `rpc.transport.heartbeat-timeout-millis`调整。单独测端口的协议往返，可在 `racerpc-go` 中执行 `go run ./cmd/raceping 127.0.0.1:18888`。这个探针覆盖 TCP 和 RACE 心跳处理。 |
 
-[网页版接入指南](docs/site/index.html) · [技术手册](docs/IntegrationGuide.md) · [协议与架构](docs/TRD.md) · [跨语言验证脚本](ci/conformance.sh)
+[帧编解码器](racerpc-protocol/src/main/java/com/jd/middleware/rpc/protocol/DefaultFrameCodec.java) · [业务 Echo 契约](racerpc-example/src/main/proto/demo/echo.proto) · [raceping](racerpc-go/cmd/raceping)
 
-[方法监控与慢接口排查](monitoring/README.md)
+## 客户端与协议入口
 
-在本地浏览网页版，可直接打开 `docs/site/index.html`，或在仓库根目录运行 `python3 -m http.server 8000 --bind 127.0.0.1` 后访问 `http://127.0.0.1:8000/docs/site/`。
+自研应用可以选对应语言的 SDK。已有 IDL 客户端的应用，可以根据下表选择 Java Provider 的监听入口。
+
+| Java Provider 入口 | 客户端如何调用 | 服务端如何暴露 |
+| --- | --- | --- |
+| `native`（默认） | 四种 RaceRPC SDK，使用 RACE over TCP。Java 网络实现为 Netty | Starter 默认启用，单监听使用 `rpc.transport.type` 和 `rpc.transport.port` |
+| `grpc` | 使用 RaceRPC 的 gRPC 传输，调用方需要编解码 RACE 帧 | 引入 `racerpc-transport-grpc`，由通用 gRPC 服务承载帧 |
+| `grpc-standard` | 任意语言按业务 `.proto` 生成的标准 gRPC 客户端，可直接调用 unary 方法 | 引入 `racerpc-transport-grpc`，通过 `contracts.grpc-standard.schema` 或 `@GrpcContract` 将描述符映射到 Java 接口 |
+| `thrift` | 按业务 `.thrift` 生成的客户端，通过 `TFramedTransport` 搭配 Binary 或 Compact 协议发送同步请求 | 引入 `racerpc-transport-thrift`，用 `@ThriftMethod` 和方法编解码器映射参数与结果 |
+
+同一 Java Provider 可以配置多个监听端口。给示例 Provider 加上启动参数 `--spring.profiles.active=provider,multiprotocol`，`EchoService` 会同时在 **18888（RACE）、50051（标准 gRPC）、9090（Thrift）** 对外服务，`HelloService` 只在 RACE 端口开放。客户端按协议连接对应端口，各监听器共用一个 `RpcServer`、业务实现和实例级治理状态。使用注册中心时，Provider 按每个服务实际开放的协议登记端口。[多协议示例配置](racerpc-example/src/main/resources/application-multiprotocol.yml) · [Thrift 契约](racerpc-example/src/main/thrift/echo.thrift)
+
+### 各语言接入
+
+| SDK | 入口 | 调用与发现 |
+| --- | --- | --- |
+| [Java](racerpc-java) | Maven 坐标 `com.jd.middleware:racerpc-java`。Spring Boot 2.7 项目可使用 `com.jd.middleware:racerpc-spring-boot-starter` | Starter 用 `@RpcService` 导出、`@RpcReferenced` 注入代理。普通 Java 可用 `RpcServer.export/start` 发布，使用 `RpcClient` 直连，或用 `ReferFactory` 建立带服务发现的代理。 |
+| [Go](racerpc-go) | 模块路径为 `github.com/jd-middleware/racerpc-go`，客户端包为该模块的 `client`。本地接入可在调用方 `go.mod` 中用 `replace` 指向本仓库的 `racerpc-go` 目录 | 提供客户端、服务端、流式调用和集群客户端。注册适配包括 Static 和 Nacos，Nacos 使用 `-tags nacos` 编译。 |
+| [Node.js](racerpc-node) | 在仓库根目录执行 `npm install ./racerpc-node`，通过 `require('racerpc-node')` 获取 `Client`、`Server` | 按地址直连，支持 unary 和流式调用，可配置断线重连。 |
+| [Python](racerpc-python) | 在虚拟环境中执行 `python -m pip install ./racerpc-python`，客户端入口为 `from racerpc.client import Client` | 提供基于 socket 的客户端、服务端、流式调用和集群客户端，包含 Static 和 Nacos 注册适配。 |
+
+Java 模块版本为 `1.0-SNAPSHOT`。供其他本地 Maven 项目依赖时，先在仓库根目录执行 `mvn install -DskipTests`。需要从 Protobuf 服务定义生成 Java 接口和调用代码时，可使用 `racerpc-codegen-maven-plugin` 的 `generate` 目标。[普通 Java 接入示例](racerpc-example/src/test/java/com/jd/middleware/rpc/example/RpcIntegrationTest.java) · [代码生成插件](racerpc-codegen-maven-plugin)
+
+## 服务发现与配置
+
+| 需求 | 接入方式 |
+| --- | --- |
+| 直连已知地址 | 直接传入 `host:port` 发起 RPC，可独立启动 Provider 和 Consumer。命令行 Echo 的客户端演示了这条路径。 |
+| 单进程开发或测试 | Java Starter 默认 `rpc.registry.type=static`。每个进程各自保存实例表，跨进程演示需像 Hello 示例一样显式提供 Provider 地址。 |
+| 跨进程服务发现 | Java 引入 `racerpc-registry-nacos`，设置 `rpc.registry.type=nacos` 和 `rpc.registry.address`。Provider 登记服务键、地址和协议，Consumer 按服务键和协议选址，随后直连 Provider。Java 提供按实例权重随机选择的负载均衡。 |
+| 接收外部配置 | `ConfigCenter` SPI 独立于注册中心。Nacos 适配器支持读、订阅和发布。Apollo 适配器支持读和订阅，发布走 Apollo 自身的入口。应用可通过监听回调应用配置变更。下文的 Starter 治理规则在进程启动时加载。 |
+| 优雅下线 | Java Provider 先进入摘流状态并拒绝新请求，再注销已发布的端点，等待在途请求完成或达到排空时限，最后关闭传输层。 |
+
+[注册中心 SPI](racerpc-registry-api) · [Nacos 注册适配](racerpc-registry-nacos) · [配置中心 SPI](racerpc-config-api)
+
+## 限流、熔断与降级
+
+**Java Provider 控制接纳多少请求，Java Consumer 控制远端失败后如何处理。** 下列配置适用于 unary 调用。
+
+| 生效位置 | 能力与行为 |
+| --- | --- |
+| Provider 并发与排队 | 支持实例、入站连接、接口、方法四个粒度的并发上限，并使用有界业务队列。实例和单连接默认各允许 1024 个在途请求，默认队列容量为 1024。接口与方法配额按需配置。达到任一适用上限或队列已满时快速拒绝。 |
+| Provider 执行超时 | 处理超时可以细化到接口和方法。方法配置优先于接口和实例配置。业务超时后，即使客户端已经收到超时结果，仍在运行的业务也要等到真正结束才释放并发名额。 |
+| Provider QPS | 可选模块 `racerpc-governance-sentinel` 通过 `rpc.governance.sentinel.enabled=true` 启用本地接口级、方法级 QPS 规则。原生、标准 gRPC 和 Thrift 入口在同一 Provider 进程内共享同一方法的规则。过载分别映射为 RACE `LIMIT`、gRPC `RESOURCE_EXHAUSTED`、Thrift 带 `LIMIT:` 前缀的应用异常。 |
+| Consumer 超时与重试 | Java 客户端限制连接总数（默认 256）和每条连接的待响应数（默认 1024）。Java 代理默认 `failfast`，重试次数为 0。启用 `failover` 并配置重试次数后，仅标记 `@RpcIdempotent` 的方法会在 `NETWORK` 或 `TIMEOUT` 时重试。 |
+| Consumer 熔断与降级 | Java 同步代理可通过 `rpc.governance.consumer-rules` 为接口或方法配置滑动窗口熔断。达到错误率门槛后在本地短路，冷却后放行一次探测。可用 `fallback-bean` 绑定业务实现的 `RpcFallback`，例如查询超时时返回缓存。熔断统计使用重试结束后的远端结果。 |
+| 自定义策略 | `UnaryAdmission` 在服务端入队前检查请求。`UnaryInterceptor` 可观察业务执行、客户端逻辑调用及单次尝试的结果与耗时。`UnaryCallPolicy` 可定制代理调用策略。Spring 项目可直接提供相应类型的 Bean。 |
+
+例如，查询和导出共用一个 Provider 时，可以给导出方法设两个名额。已接纳的导出在排队和执行期间都占用配额，第三个并发导出可立即收到 `LIMIT`，查询仍可申请剩余的实例名额。
+
+```yaml
+rpc:
+  governance:
+    method-limits:
+      - service-key: "default/com.example.OrderService:1.0.0"
+        method: exportReport
+        max-inflight: 2
+```
+
+查询和导出仍然共享业务线程与下游资源。仓库提供混合负载测试，在导出打满时同时检查超额拒绝耗时、查询成功率和查询 P99，可按部署环境调整延迟目标。[慢接口验收与指标说明](monitoring/README.md) · [跨协议配额测试](racerpc-example/src/test/java/com/jd/middleware/rpc/example/ProviderProtocolsTest.java)
+
+## 观测、调试与验证
+
+- **看方法耗时。** Java Starter 设置 `rpc.metrics.enabled=true` 后在默认 `9464` 端口提供 `/metrics`。服务端可查看各方法的在途数、排队耗时和过载拒绝。调用方分别统计逻辑调用与单次尝试，还可查看熔断和降级结果。同机启动两个采集端时，分别配置 `rpc.metrics.port`。[Prometheus 示例配置](monitoring/prometheus.yml) · [Grafana 面板](monitoring/racerpc-methods.json)
+- **跟踪一次调用。** Hello 示例已将 `com.jd.middleware.rpc.transport.nativec` 的日志级别设为 `DEBUG`。RACE 附件可透传 `traceId`、`spanId` 等上下文。Java 另提供 `TracingClusterInvoker` 和 SkyWalking 适配器，供需要链路追踪的应用组合使用。[追踪实现](racerpc-governance/src/main/java/com/jd/middleware/rpc/governance/trace/TracingClusterInvoker.java) · [RPC 错误码](docs/error-codes.md)
+- **验证跨语言互通。** 在仓库根目录运行 `bash ci/conformance.sh`。脚本构建 Go 互通测试程序，准备 Node.js 和 Python 依赖，运行各 SDK 单测和 Maven 集成测试。Java 分别与 Go、Node.js、Python 的双向 unary 调用有独立测试。[验证脚本](ci/conformance.sh) · [集成测试目录](racerpc-example/src/test/java/com/jd/middleware/rpc/example)
+- **本地浏览接入指南。** 在仓库根目录运行 `python3 -m http.server 8000 --bind 127.0.0.1`，浏览器访问 `http://127.0.0.1:8000/docs/site/`。也可以直接打开 HTML 文件。[网页版接入指南](docs/site/index.html) · [技术手册](docs/IntegrationGuide.md) · [协议与架构设计](docs/TRD.md)
