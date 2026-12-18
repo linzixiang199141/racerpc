@@ -1,0 +1,14 @@
+README.md
+  h_d81984b2cbd546 3,5-38,40-105,107,109,111-114
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "df3706be2aaf842cb8f1fd40483c7de287db2135",
+  "prompts": {},
+  "humans": {
+    "h_d81984b2cbd546": {
+      "author": "linzixiang199141 <45085325+linzixiang199141@users.noreply.github.com>"
+    }
+  }
+}
