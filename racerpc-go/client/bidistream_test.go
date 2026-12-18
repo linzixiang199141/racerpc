@@ -3,7 +3,9 @@ package client
 import (
 	"errors"
 	"io"
+	"strconv"
 	"testing"
+	"time"
 
 	pb "github.com/jd-middleware/racerpc-go/demo"
 	"github.com/jd-middleware/racerpc-go/server"
@@ -76,11 +78,8 @@ func TestGoBidiSelfLoop(t *testing.T) {
 	}
 	// 收 EOF
 	_, err = bs.Recv()
-	if !errors.Is(err, io.EOF) && err != errEOF {
-		// bidiEOF/server 侧 EOF 表现为 nil+err，client Recv 返回 errEOF
-		if err == nil {
-			t.Fatalf("expect EOF after close send, got nil")
-		}
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("want EOF after close send, got %v", err)
 	}
 }
 
@@ -92,14 +91,16 @@ func (h *clientStreamSumHandler) NewClientMessage() proto.Message { return &pb.E
 func (h *clientStreamSumHandler) Handle(recv *server.BidiReceiver, sender *server.StreamSender) error {
 	var count int
 	for {
-		msg, err := recv.Recv()
-		if err != nil {
+		_, err := recv.Recv()
+		if errors.Is(err, io.EOF) {
 			break
 		}
-		_ = msg.(*pb.EchoReq)
+		if err != nil {
+			return err
+		}
 		count++
 	}
-	if err := sender.Send(&pb.EchoResp{Message: "sum", From: "client-stream-sum"}); err != nil {
+	if err := sender.Send(&pb.EchoResp{Message: strconv.Itoa(count), From: "client-stream-sum"}); err != nil {
 		return err
 	}
 	return sender.Close()
@@ -108,7 +109,9 @@ func (h *clientStreamSumHandler) Handle(recv *server.BidiReceiver, sender *serve
 func TestGoClientStreamSelfLoop(t *testing.T) {
 	srv := server.New("127.0.0.1:0")
 	srv.RegisterBidiStream(bidiServiceKey, "sum", &clientStreamSumHandler{})
-	_ = srv.Start()
+	if err := srv.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
 	defer srv.Stop()
 
 	c, err := Dial(srv.Addr())
@@ -130,18 +133,23 @@ func TestGoClientStreamSelfLoop(t *testing.T) {
 	if err := bs.CloseSend(); err != nil {
 		t.Fatalf("close send: %v", err)
 	}
-	// 收单条响应
+	// Wait for both DATA and CLOSE before the first read.
+	select {
+	case <-bs.state.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for the server to finish")
+	}
 	resp, err := bs.Recv()
 	if err != nil {
 		t.Fatalf("recv: %v", err)
 	}
 	echo := resp.(*pb.EchoResp)
-	if echo.GetFrom() != "client-stream-sum" {
-		t.Fatalf("unexpected from: %s", echo.GetFrom())
+	if echo.GetMessage() != "3" || echo.GetFrom() != "client-stream-sum" {
+		t.Fatalf("unexpected aggregate response: %v", echo)
 	}
 	// 再收应 EOF
 	_, err = bs.Recv()
-	if err == nil {
-		t.Fatalf("expect EOF after single response")
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("want EOF after single response, got %v", err)
 	}
 }

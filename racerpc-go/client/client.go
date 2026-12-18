@@ -451,19 +451,11 @@ func (c *Client) failPending(reason string) {
 	// 通知所有进行中的流：连接关闭
 	c.streamMu.Lock()
 	for _, sh := range c.streams {
-		if sh.bidi {
-			// bidi 流走 chan，无 handler；经 recvErr 通知 Recv 调用方。
-			sh.once.Do(func() {
-				select {
-				case sh.recvErr <- errors.New(reason):
-				default:
-				}
-				close(sh.done)
-			})
-		} else if sh.handler != nil {
-			sh.handler.OnError(errors.New(reason))
+		err := errors.New(reason)
+		if sh.handler != nil {
+			sh.handler.OnError(err)
 		}
-		sh.finish()
+		sh.finish(err)
 	}
 	c.streams = map[int32]*streamState{}
 	c.streamMu.Unlock()

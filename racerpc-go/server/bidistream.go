@@ -1,6 +1,7 @@
 package server
 
 import (
+	"io"
 	"net"
 	"sync"
 
@@ -22,7 +23,7 @@ type BidiStreamHandler interface {
 
 // BidiReceiver 服务端接收 client 推送的消息。
 type BidiReceiver struct {
-	conn    net.Conn
+	conn     net.Conn
 	streamID int32
 	newMsg   func() proto.Message
 	recvCh   chan proto.Message
@@ -36,15 +37,15 @@ func (r *BidiReceiver) Recv() (proto.Message, error) {
 	case msg := <-r.recvCh:
 		return msg, nil
 	case <-r.closed:
-		return nil, errBidiEOF
+		// The read loop queued all preceding DATA before receiving CloseSend.
+		select {
+		case msg := <-r.recvCh:
+			return msg, nil
+		default:
+			return nil, io.EOF
+		}
 	}
 }
-
-var errBidiEOF = bidiEOF{}
-
-type bidiEOF struct{}
-
-func (bidiEOF) Error() string { return "bidi stream EOF" }
 
 // RegisterBidiStream 注册 bidi/client-streaming 服务。
 func (s *Server) RegisterBidiStream(serviceKey, methodName string, h BidiStreamHandler) {

@@ -3,6 +3,7 @@ package client
 import (
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -90,19 +91,22 @@ type streamState struct {
 	newMsg  NewMsgFn
 	done    chan struct{} // OnComplete/OnError 后关闭
 	once    sync.Once
-	// bidi 模式：recvCh 推送入站消息，recvErr 推送入站错误/EOF。
+	// bidi 模式：recvCh 按序保存入站消息，done 关闭后可读取终止原因。
 	// bidi=true 时 deliverStreamFrame 走 chan 分流，不走 handler 回调。
-	bidi    bool
-	recvCh  chan proto.Message
-	recvErr chan error
+	bidi        bool
+	recvCh      chan proto.Message
+	terminalErr error
 }
 
 func newStreamState(h StreamHandler, newMsg NewMsgFn) *streamState {
 	return &streamState{handler: h, newMsg: newMsg, done: make(chan struct{})}
 }
 
-func (s *streamState) finish() {
-	s.once.Do(func() { close(s.done) })
+func (s *streamState) finish(err error) {
+	s.once.Do(func() {
+		s.terminalErr = err
+		close(s.done)
+	})
 }
 
 // deliverStreamFrame 由 readLoop 调用，分发 STREAM_* 帧到对应 streamState。
@@ -119,13 +123,7 @@ func (c *Client) deliverStreamFrame(f *frame.Frame) {
 		case frame.FrameStreamData:
 			msg := sh.newMsg()
 			if err := proto.Unmarshal(f.Body, msg); err != nil {
-				sh.once.Do(func() {
-					select {
-					case sh.recvErr <- fmt.Errorf("unmarshal stream data: %w", err):
-					default:
-					}
-					close(sh.done)
-				})
+				sh.finish(fmt.Errorf("unmarshal stream data: %w", err))
 				return
 			}
 			select {
@@ -133,25 +131,13 @@ func (c *Client) deliverStreamFrame(f *frame.Frame) {
 			case <-sh.done:
 			}
 		case frame.FrameStreamClose:
-			sh.once.Do(func() {
-				select {
-				case sh.recvErr <- nil:
-				default:
-				}
-				close(sh.done)
-			})
+			sh.finish(io.EOF)
 		case frame.FrameStreamRst:
 			msg := f.Attachments["error"]
 			if msg == "" {
 				msg = "stream reset"
 			}
-			sh.once.Do(func() {
-				select {
-				case sh.recvErr <- errors.New(msg):
-				default:
-				}
-				close(sh.done)
-			})
+			sh.finish(errors.New(msg))
 		}
 		return
 	}
@@ -161,19 +147,19 @@ func (c *Client) deliverStreamFrame(f *frame.Frame) {
 		msg := sh.newMsg()
 		if err := proto.Unmarshal(f.Body, msg); err != nil {
 			sh.handler.OnError(fmt.Errorf("unmarshal stream data: %w", err))
-			sh.finish()
+			sh.finish(nil)
 			return
 		}
 		sh.handler.OnData(int(f.Sequence), msg)
 	case frame.FrameStreamClose:
 		sh.handler.OnComplete()
-		sh.finish()
+		sh.finish(nil)
 	case frame.FrameStreamRst:
 		msg := f.Attachments["error"]
 		if msg == "" {
 			msg = "stream reset"
 		}
 		sh.handler.OnError(errors.New(msg))
-		sh.finish()
+		sh.finish(nil)
 	}
 }

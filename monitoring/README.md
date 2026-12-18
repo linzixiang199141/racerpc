@@ -71,4 +71,4 @@ mvn -pl racerpc-example -am test -Dtest=MethodLoadMetricsTest -Dsurefire.failIfN
 
 两组门槛默认各为 50 ms，可在命令后追加 `-Dracerpc.test.queryP99Ms=20 -Dracerpc.test.limitP99Ms=10` 设定环境目标。延迟从客户端发起到收到并解析响应，按每组样本的第 99 百分位计算。
 
-多协议联合验收使用 `ProviderProtocolsTest#allThreeProtocolsShareFiveSlotsWhileQueriesMeetTarget`。它在同一 Provider 上用两个 native、两个标准 gRPC、一个 Thrift 调用占住慢方法，再从三个入口分别发送 100 次超额请求，同时测量同一接口另一个方法的客户端 P99。中断后配额的释放时机由 `MethodLoadMetricsTest#timedOutExportHoldsMethodSlotUntilItReturns` 验证。
+多协议联合验收使用 `ProviderProtocolsTest#allThreeProtocolsShareQuotaWhileQueriesMeetTarget`。它在同一 Provider 上让 native、标准 gRPC、Thrift 各发一个调用，占满慢方法的三个并发名额，给查询留出业务线程，再从三个入口分别发送 100 次超额请求，同时测量同一接口另一个方法的客户端 P99。中断后配额的释放时机由 `MethodLoadMetricsTest#timedOutExportHoldsMethodSlotUntilItReturns` 验证。

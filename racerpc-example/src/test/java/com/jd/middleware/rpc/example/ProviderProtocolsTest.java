@@ -185,10 +185,12 @@ public class ProviderProtocolsTest {
     }
 
     @Test
-    public void allThreeProtocolsShareFiveSlotsWhileQueriesMeetTarget() throws Exception {
+    public void allThreeProtocolsShareQuotaWhileQueriesMeetTarget() throws Exception {
         Map<String, Object> ports = new LinkedHashMap<>();
         for (String protocol : Arrays.asList("native", "grpc-standard", "thrift")) ports.put(protocol, 0);
-        try (AnnotationConfigApplicationContext ctx = context(ports, 5, Echo.class, Consumer.class, RecordAdmission.class)) {
+        // One slow call per protocol leaves a query worker even in the minimum four-thread pool.
+        int quota = ports.size();
+        try (AnnotationConfigApplicationContext ctx = context(ports, quota, Echo.class, Consumer.class, RecordAdmission.class)) {
             RegistryDiscovery discovery = ctx.getBean(RegistryDiscovery.class);
             InstanceInfo nativePeer = discovery.listInstances(KEY, "native").get(0);
             int grpc = discovery.listInstances(KEY, "grpc-standard").get(0).getPort();
@@ -198,11 +200,11 @@ public class ProviderProtocolsTest {
             server.setHandlerTimeout(15000);
             RpcClient client = ctx.getBean(RpcClient.class);
             Echo echo = ctx.getBean(Echo.class);
-            echo.entered = new CountDownLatch(5);
+            echo.entered = new CountDownLatch(quota);
             EchoReq hold = EchoReq.newBuilder().setMessage("hold").build();
             EchoReq probe = EchoReq.getDefaultInstance();
             ManagedChannel channel = ManagedChannelBuilder.forAddress("127.0.0.1", grpc).usePlaintext().build();
-            ExecutorService workers = Executors.newFixedThreadPool(5);
+            ExecutorService workers = Executors.newFixedThreadPool(quota);
             CollectorRegistry samples = new CollectorRegistry();
             server.setMetricsProvider(new PrometheusMetricsProvider(samples));
             RpcRequest query = new RpcRequest();
@@ -214,11 +216,9 @@ public class ProviderProtocolsTest {
                 for (int i = 0; i < 40; i++) client.invoke(nativePeer, query, new InvocationContext(), 3000).get();
                 List<Future<String>> held = new ArrayList<>();
                 EchoService nativeClient = ctx.getBean(Consumer.class).echo;
-                for (int i = 0; i < 2; i++) {
-                    held.add(workers.submit(() -> nativeClient.echo(hold).getMessage()));
-                    held.add(workers.submit(() -> ClientCalls.blockingUnaryCall(channel, ECHO,
-                            CallOptions.DEFAULT.withDeadlineAfter(15, TimeUnit.SECONDS), hold).getMessage()));
-                }
+                held.add(workers.submit(() -> nativeClient.echo(hold).getMessage()));
+                held.add(workers.submit(() -> ClientCalls.blockingUnaryCall(channel, ECHO,
+                        CallOptions.DEFAULT.withDeadlineAfter(15, TimeUnit.SECONDS), hold).getMessage()));
                 held.add(workers.submit(() -> thriftOnSocket(thrift, "hold")));
                 assertTrue(echo.entered.await(3, TimeUnit.SECONDS));
                 for (int i = 0; i < 100; i++) {
@@ -233,7 +233,7 @@ public class ProviderProtocolsTest {
                     assertEquals("ok", result.getMessage());
                 }
                 assertEquals(new HashSet<>(ports.keySet()), ctx.getBean(RecordAdmission.class).protocols);
-                assertEquals(5.0, samples.getSampleValue("rpc_server_method_inflight",
+                assertEquals(quota, samples.getSampleValue("rpc_server_method_inflight",
                         new String[]{"service","method"}, new String[]{KEY,"echo"}), 0);
                 assertEquals(300.0, samples.getSampleValue("rpc_server_admission_rejections_total",
                         new String[]{"service","method","reason"}, new String[]{KEY,"echo","LIMIT"}), 0);
@@ -243,7 +243,7 @@ public class ProviderProtocolsTest {
                 }
                 Collections.sort(times);
                 double p99 = times.get(98) / 1_000_000.0;
-                System.out.printf("mixed native/gRPC/Thrift: held=5, LIMIT=300, queries=100, query P99 %.2f ms%n", p99);
+                System.out.printf("mixed native/gRPC/Thrift: held=%d, LIMIT=300, queries=100, query P99 %.2f ms%n", quota, p99);
                 assertTrue("query P99 " + p99, p99 <= Double.parseDouble(System.getProperty("racerpc.test.queryP99Ms", "50")));
                 echo.release.countDown();
                 for (Future<String> task : held) assertEquals("hold", task.get(5, TimeUnit.SECONDS));

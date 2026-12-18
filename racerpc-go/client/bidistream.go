@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -18,14 +17,9 @@ import (
 // 适用于 client-streaming（只 Send 不 Recv，或 Recv 单个 close）与 bidi-streaming。
 type BidiStream struct {
 	conn      net.Conn
-	client    *Client
+	state     *streamState
 	streamID  int32
 	requestID int64
-
-	recvCh  chan proto.Message // server 推送的消息（STREAM_DATA）
-	recvErr chan error         // server 端错误/结束
-	done    chan struct{}      // 流彻底结束（任何一方 close 或 rst）
-	once    sync.Once
 
 	sendClosed atomic.Bool
 }
@@ -45,11 +39,10 @@ func (c *Client) InvokeBidiStream(serviceKey, methodName string, args []proto.Me
 	id := int64(atomic.AddUint64(&c.nextID, 1))
 	streamID := int32(id)
 	sh := &streamState{
-		newMsg:  newMsg,
-		done:    make(chan struct{}),
-		bidi:    true,
-		recvCh:  make(chan proto.Message, 16),
-		recvErr: make(chan error, 1),
+		newMsg: newMsg,
+		done:   make(chan struct{}),
+		bidi:   true,
+		recvCh: make(chan proto.Message, 16),
 	}
 	c.streamMu.Lock()
 	c.streams[streamID] = sh
@@ -85,12 +78,9 @@ func (c *Client) InvokeBidiStream(serviceKey, methodName string, args []proto.Me
 
 	bs := &BidiStream{
 		conn:      conn,
-		client:    c,
+		state:     sh,
 		streamID:  streamID,
 		requestID: id,
-		recvCh:    sh.recvCh,
-		recvErr:   sh.recvErr,
-		done:      sh.done,
 	}
 
 	if timeoutMillis > 0 {
@@ -99,7 +89,7 @@ func (c *Client) InvokeBidiStream(serviceKey, methodName string, args []proto.Me
 			defer timer.Stop()
 			select {
 			case <-timer.C:
-				bs.finishWithError(context.DeadlineExceeded)
+				sh.finish(context.DeadlineExceeded)
 			case <-sh.done:
 			}
 		}()
@@ -155,28 +145,22 @@ func (b *BidiStream) CloseSend() error {
 // Recv 接收对端一条推送。流正常结束时返回 nil, io.EOF。
 func (b *BidiStream) Recv() (proto.Message, error) {
 	select {
-	case msg := <-b.recvCh:
+	case msg := <-b.state.recvCh:
 		return msg, nil
-	case err := <-b.recvErr:
-		if err == nil {
-			return nil, errEOF
-		}
-		return nil, err
-	case <-b.done:
+	case <-b.state.done:
+		// The read loop may already have queued DATA before processing CLOSE or RST.
 		select {
-		case err := <-b.recvErr:
-			if err != nil {
-				return nil, err
-			}
+		case msg := <-b.state.recvCh:
+			return msg, nil
 		default:
+			return nil, b.state.terminalErr
 		}
-		return nil, errEOF
 	}
 }
 
 // Close 主动关闭流（STREAM_RST）。幂等。
 func (b *BidiStream) Close() error {
-	b.finishWithError(errors.New("client closed stream"))
+	b.state.finish(errors.New("client closed stream"))
 	f := &frame.Frame{
 		FrameType:        frame.FrameStreamRst,
 		SerializeType:    frame.SerializeProtobuf,
@@ -187,21 +171,3 @@ func (b *BidiStream) Close() error {
 	_ = writeFrame(b.conn, f)
 	return nil
 }
-
-func (b *BidiStream) finishWithError(err error) {
-	b.client.streamMu.RLock()
-	sh, ok := b.client.streams[b.streamID]
-	b.client.streamMu.RUnlock()
-	if !ok {
-		return
-	}
-	sh.once.Do(func() {
-		select {
-		case sh.recvErr <- err:
-		default:
-		}
-		close(sh.done)
-	})
-}
-
-var errEOF = errors.New("stream EOF")
