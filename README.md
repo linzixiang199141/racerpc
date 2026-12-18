@@ -112,3 +112,7 @@ rpc:
 - **跟踪一次调用。** Hello 示例已将 `com.jd.middleware.rpc.transport.nativec` 的日志级别设为 `DEBUG`。RACE 附件可透传 `traceId`、`spanId` 等上下文。Java 另提供 `TracingClusterInvoker` 和 SkyWalking 适配器，供需要链路追踪的应用组合使用。[追踪实现](racerpc-governance/src/main/java/com/jd/middleware/rpc/governance/trace/TracingClusterInvoker.java) · [RPC 错误码](docs/error-codes.md)
 - **验证跨语言互通。** 在仓库根目录运行 `bash ci/conformance.sh`。脚本构建 Go 互通测试程序，准备 Node.js 和 Python 依赖，运行各 SDK 单测和 Maven 集成测试。Java 分别与 Go、Node.js、Python 的双向 unary 调用有独立测试。[验证脚本](ci/conformance.sh) · [集成测试目录](racerpc-example/src/test/java/com/jd/middleware/rpc/example)
 - **本地浏览接入指南。** 在仓库根目录运行 `python3 -m http.server 8000 --bind 127.0.0.1`，浏览器访问 `http://127.0.0.1:8000/docs/site/`。也可以直接打开 HTML 文件。[网页版接入指南](docs/site/index.html) · [技术手册](docs/IntegrationGuide.md) · [协议与架构设计](docs/TRD.md)
+
+## 许可证
+
+RaceRPC 采用 [Apache License 2.0](LICENSE)。
