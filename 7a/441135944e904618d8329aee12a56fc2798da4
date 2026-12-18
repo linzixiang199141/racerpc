@@ -1,0 +1,16 @@
+LICENSE
+  h_d81984b2cbd546 1-202
+README.md
+  h_d81984b2cbd546 115-118
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "7a441135944e904618d8329aee12a56fc2798da4",
+  "prompts": {},
+  "humans": {
+    "h_d81984b2cbd546": {
+      "author": "linzixiang199141 <45085325+linzixiang199141@users.noreply.github.com>"
+    }
+  }
+}
