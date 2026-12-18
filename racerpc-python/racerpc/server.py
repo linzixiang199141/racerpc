@@ -1,0 +1,655 @@
+"""Unary + streaming RPC 服务端，与 Java native / Go / Node server 互通。"""
+import socket
+import threading
+import time
+
+from racerpc import frame, wire, metrics
+from google.protobuf import message as _pb_message
+
+
+class _NullLogger:
+    """默认静默 logger（对齐 Go io.Discard）。注入的 logger 需实现 log(level, msg, **fields)。"""
+
+    def log(self, level, msg, **fields):
+        pass
+
+
+_NULL = _NullLogger()
+
+
+def _peer_ok(conn):
+    try:
+        return conn.getpeername()
+    except Exception:
+        return None
+
+
+class Handler:
+    def handle(self, param_types, param_bytes):
+        """返回 proto.Message 或抛异常。"""
+        raise NotImplementedError
+
+
+class StreamHandler:
+    """server-streaming：业务实现 handle(param_types, param_bytes, sender)。
+    通过 sender.send 推多条结果，最后 sender.close() 结束流。"""
+
+    def handle(self, param_types, param_bytes, sender):
+        raise NotImplementedError
+
+
+class BidiStreamHandler:
+    """bidi / client-streaming：业务实现 new_client_message 与 handle(recv, sender)。
+    recv.recv() 收 client 推送（CloseSend 后返回 None 表示 EOF）；
+    sender.send 推回 client，sender.close 结束流。"""
+
+    def new_client_message(self):
+        raise NotImplementedError
+
+    def handle(self, recv, sender):
+        raise NotImplementedError
+
+
+class StreamSender:
+    """Provider 端流推送器，与 Go StreamSender / Node sender 语义一致。"""
+
+    def __init__(self, conn, stream_id, request_id, consistency, lock):
+        self._conn = conn
+        self._stream_id = stream_id
+        self._request_id = request_id
+        self._consistency = consistency
+        self._lock = lock
+        self._sequence = 0
+
+    def send(self, msg):
+        self._sequence += 1
+        body = msg.SerializeToString() if msg is not None else b""
+        f = frame.Frame(frame_type=frame.FRAME_STREAM_DATA,
+                        serialize_type=frame.SERIALIZE_PROTOBUF,
+                        consistency_level=self._consistency,
+                        stream_id=self._stream_id, request_id=self._request_id,
+                        sequence=self._sequence, body=body)
+        try:
+            with self._lock:
+                self._conn.sendall(frame.encode(f))
+        except OSError:
+            raise StreamClosedError()
+
+    def close(self):
+        f = frame.Frame(frame_type=frame.FRAME_STREAM_CLOSE,
+                        serialize_type=frame.SERIALIZE_PROTOBUF,
+                        consistency_level=self._consistency,
+                        stream_id=self._stream_id, request_id=self._request_id)
+        try:
+            with self._lock:
+                self._conn.sendall(frame.encode(f))
+        except OSError:
+            pass
+
+    def error(self, err):
+        msg = str(err)
+        f = frame.Frame(frame_type=frame.FRAME_STREAM_RST,
+                        serialize_type=frame.SERIALIZE_PROTOBUF,
+                        consistency_level=self._consistency,
+                        stream_id=self._stream_id, request_id=self._request_id,
+                        attachments={"error": msg})
+        try:
+            with self._lock:
+                self._conn.sendall(frame.encode(f))
+        except OSError:
+            pass
+
+
+class StreamClosedError(Exception):
+    pass
+
+
+class BidiReceiver:
+    """服务端接收 client 推送。recv() 返回 proto.Message 或 None（EOF）。"""
+
+    def __init__(self, new_msg):
+        self._new_msg = new_msg
+        self._q = _BidiQueue()
+        self._once = threading.Lock()
+        self._closed = False
+
+    def recv(self, timeout=None):
+        item = self._q.get(timeout)
+        if item is _EOF:
+            return None
+        return item
+
+    def _deliver(self, msg):
+        self._q.put(msg)
+
+    def _close(self):
+        with self._once:
+            if self._closed:
+                return
+            self._closed = True
+        self._q.put(_EOF)
+
+
+_EOF = object()
+
+
+class _BidiQueue:
+    """单条投递队列：waiters（等待者）优先于 backlog。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._items = []
+        self._waiters = []
+
+    def put(self, item):
+        with self._lock:
+            if self._waiters:
+                w = self._waiters.pop(0)
+                w["item"] = item
+                w["event"].set()
+            else:
+                self._items.append(item)
+
+    def get(self, timeout):
+        with self._lock:
+            if self._items:
+                return self._items.pop(0)
+            w = {"item": None, "event": threading.Event()}
+            self._waiters.append(w)
+        if timeout is not None:
+            ok = w["event"].wait(timeout)
+            if not ok:
+                with self._lock:
+                    if w in self._waiters:
+                        self._waiters.remove(w)
+                        return None
+                # 已被 put 唤醒，回落取值
+                return w["item"]
+        else:
+            w["event"].wait()
+        return w["item"]
+
+
+class Server:
+    # 默认 inflight 上限（批次 6⑧）：背压端到端生效的前置。<=0 不限。
+    DEFAULT_MAX_INFLIGHT = 1024
+    # 默认 server 侧 handler 超时，对齐 client 默认调用超时。
+    DEFAULT_HANDLER_TIMEOUT = 10.0
+
+    def __init__(self, addr):
+        self.addr = addr
+        self._handlers = {}
+        self._stream_handlers = {}
+        self._bidi_handlers = {}
+        self._lock = threading.Lock()
+        self._ln = None
+        self._actual_addr = None
+        self._rate_limiter = None  # RateLimiter: try_acquire(key, permits) -> bool
+        # 结构化日志（批次 6⑩）：默认 NullHandler 静默，set_logger 注入。
+        self._logger = None  # 延迟初始化，set_logger 优先
+        # 背压与优雅停机
+        self._max_inflight = self.DEFAULT_MAX_INFLIGHT
+        self._inflight = 0
+        self._inflight_lock = threading.Lock()
+        self._inflight_cond = threading.Condition(self._inflight_lock)
+        self._draining = False
+        self._stopped = False
+        self._conns = set()
+        self._conns_lock = threading.Lock()
+        # handler 超时
+        self._handler_timeout = self.DEFAULT_HANDLER_TIMEOUT
+        # 异步 unary 执行器（批次 6⑧）：有界线程池 + 有界队列，
+        # 队列满 → dispatch 快速失败回 LIMIT（背压自然传导，不阻塞 read loop）。
+        self._executor = None
+        self._executor_lock = threading.Lock()
+
+    def register(self, service_key, method_name, handler):
+        with self._lock:
+            self._handlers[service_key + "#" + method_name] = handler
+
+    def register_stream(self, service_key, method_name, handler):
+        """注册 server-streaming 服务。handler: StreamHandler 实例。"""
+        with self._lock:
+            self._stream_handlers[service_key + "#" + method_name] = handler
+
+    def register_bidi_stream(self, service_key, method_name, handler):
+        """注册 bidi / client-streaming 服务。handler: BidiStreamHandler 实例。"""
+        with self._lock:
+            self._bidi_handlers[service_key + "#" + method_name] = handler
+
+    def set_rate_limiter(self, limiter):
+        """注入限流器，需实现 try_acquire(key:str, permits:int)->bool。"""
+        self._rate_limiter = limiter
+
+    def set_logger(self, logger):
+        """注入结构化 logger，需实现 log(level, msg, **fields)。默认静默（对齐 Go io.Discard）。"""
+        self._logger = logger
+
+    def _log(self, level, msg, **fields):
+        lg = self._logger if self._logger is not None else _NULL
+        try:
+            lg.log(level, msg, **fields)
+        except Exception:
+            # 日志不应影响主流程
+            pass
+
+    def set_max_inflight(self, n):
+        """设置 Provider 端 inflight 并发上限（<=0 不限）。溢出回 LIMIT: server busy。"""
+        self._max_inflight = n
+
+    def set_handler_timeout(self, seconds):
+        """设置 server 侧 handler 超时（秒）。超时回 TIMEOUT，handler 线程仍会跑完
+        （Python 无法强杀线程），inflight 在 handler 真正结束时释放。<=0 不限。"""
+        self._handler_timeout = float(seconds) if seconds else 0.0
+
+    def _get_executor(self):
+        """惰性创建 ThreadPoolExecutor：max_workers = inflight 上限。
+        并发上限由 _acquire_inflight 在 dispatch 时把关（inflight semaphore 先挡，
+        executor 队列不会溢出），队列用默认无界即可。"""
+        with self._executor_lock:
+            if self._executor is None:
+                from concurrent.futures import ThreadPoolExecutor
+                cap = self._max_inflight if self._max_inflight > 0 else 1024
+                self._executor = ThreadPoolExecutor(
+                    max_workers=cap, thread_name_prefix="rpc-server")
+            return self._executor
+
+    def inflight(self):
+        with self._inflight_lock:
+            return self._inflight
+
+    def is_draining(self):
+        return self._draining
+
+    def _acquire_inflight(self):
+        """占一个 inflight 额度。draining 或超限时返回 False。"""
+        if self._draining:
+            return False
+        if self._max_inflight <= 0:
+            with self._inflight_lock:
+                self._inflight += 1
+            return True
+        with self._inflight_lock:
+            if self._inflight >= self._max_inflight:
+                return False
+            self._inflight += 1
+            return True
+
+    def _release_inflight(self):
+        with self._inflight_lock:
+            self._inflight -= 1
+            if self._inflight <= 0:
+                self._inflight = 0
+                self._inflight_cond.notify_all()
+
+    def shutdown(self, timeout=10.0):
+        """优雅停机：markDraining 拒新请求 → 等 inflight 归零或超时 → 关 listener。
+        返回是否在超时前归零。"""
+        self._draining = True
+        self._log("info", "rpc shutdown: draining started", addr=self._actual_addr,
+                  inflight=self.inflight())
+        drained = self._wait_inflight(timeout)
+        self.stop()
+        # 关 executor：等在途 worker 完成（wait=True）。stop 已关 listener，新请求不会再进 executor。
+        with self._executor_lock:
+            ex = self._executor
+            self._executor = None
+        if ex is not None:
+            try:
+                ex.shutdown(wait=True)
+            except Exception:
+                pass
+        self._log("info", "rpc shutdown: done", addr=self._actual_addr,
+                  drained=drained, inflight=self.inflight())
+        return drained
+
+    def _wait_inflight(self, timeout):
+        deadline = time.time() + timeout
+        with self._inflight_lock:
+            while self._inflight > 0:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return False
+                self._inflight_cond.wait(remaining)
+            return True
+
+    def start(self):
+        try:
+            self._ln = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self._ln.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._ln.bind(self.addr)
+            self._ln.listen(128)
+        except OSError as e:
+            self._log("error", "rpc listen failed", addr=self.addr, err=str(e))
+            raise
+        host, port = self._ln.getsockname()[:2]
+        self._actual_addr = (host, port)
+        self._log("info", "rpc listening", addr=self._actual_addr)
+        t = threading.Thread(target=self._accept_loop, daemon=True)
+        t.start()
+
+    def actual_addr(self):
+        return self._actual_addr
+
+    def stop(self):
+        try:
+            self._ln.close()
+        except Exception:
+            pass
+
+    def disconnect_all(self):
+        """强制关闭所有活跃 client 连接（测试/运维用，模拟连接中断）。"""
+        with self._conns_lock:
+            conns = list(self._conns)
+        for c in conns:
+            try:
+                c.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                c.close()
+            except Exception:
+                pass
+
+    def _accept_loop(self):
+        while True:
+            try:
+                conn, _ = self._ln.accept()
+            except OSError:
+                return
+            with self._conns_lock:
+                self._conns.add(conn)
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn):
+        buf = b""
+        conn_lock = threading.Lock()
+        bidi_streams = {}  # stream_id -> BidiReceiver
+        bidi_lock = threading.Lock()
+        try:
+            while True:
+                try:
+                    chunk = conn.recv(4096)
+                except OSError as e:
+                    self._log("warn", "rpc conn read error",
+                              addr=_peer_ok(conn), err=str(e))
+                    self._fail_bidi_all(bidi_streams, bidi_lock)
+                    return
+                if not chunk:
+                    self._fail_bidi_all(bidi_streams, bidi_lock)
+                    return
+                buf += chunk
+                while True:
+                    try:
+                        f, consumed = frame.decode(buf)
+                    except frame.ShortReadError:
+                        break
+                    except frame.MagicMismatchError:
+                        self._fail_bidi_all(bidi_streams, bidi_lock)
+                        return
+                    buf = buf[consumed:]
+                    self._handle(conn, f, conn_lock, bidi_streams, bidi_lock)
+        finally:
+            with self._conns_lock:
+                self._conns.discard(conn)
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _fail_bidi_all(self, bidi_streams, bidi_lock):
+        with bidi_lock:
+            for recv in bidi_streams.values():
+                recv._close()
+
+    def _handle(self, conn, f, conn_lock, bidi_streams, bidi_lock):
+        ft = f.frame_type
+        if ft == frame.FRAME_HEARTBEAT_PING:
+            pong = frame.Frame(frame_type=frame.FRAME_HEARTBEAT_PONG, request_id=f.request_id)
+            with conn_lock:
+                conn.sendall(frame.encode(pong))
+            return
+        if ft == frame.FRAME_REQUEST:
+            self._dispatch_unary(conn, f, conn_lock)
+            return
+        if ft == frame.FRAME_STREAM_OPEN:
+            self._handle_stream_open(conn, f, conn_lock, bidi_streams, bidi_lock)
+            return
+        if ft == frame.FRAME_STREAM_DATA:
+            self._deliver_bidi_data(f, bidi_streams, bidi_lock)
+            return
+        if ft == frame.FRAME_STREAM_CLOSE:
+            self._close_bidi_recv(f, bidi_streams, bidi_lock)
+            return
+        # STREAM_RST 等：忽略
+
+    def _send_unary_resp(self, conn, f, conn_lock, body):
+        """串行化 conn 写（conn_lock 已是 per-conn）。"""
+        resp = frame.Frame(frame_type=frame.FRAME_RESPONSE,
+                           request_id=f.request_id, body=body)
+        try:
+            with conn_lock:
+                conn.sendall(frame.encode(resp))
+        except OSError:
+            pass
+
+    def _dispatch_unary(self, conn, f, conn_lock):
+        """read loop 线程执行：摘流/背压快路径判断同步完成并回拒绝响应；
+        通过后提交 executor 异步执行 handler（批次 6⑧），让同连接多请求并发、
+        inflight 上限端到端生效。"""
+        # 摘流：快路径
+        if self._draining:
+            self._log("warn", "rpc reject: draining", requestId=f.request_id)
+            body = wire.build_error_response("NETWORK", "server draining")
+            self._send_unary_resp(conn, f, conn_lock, body)
+            return
+        # 背压：快路径
+        if not self._acquire_inflight():
+            self._log("warn", "rpc reject: inflight full",
+                      requestId=f.request_id, inflight=self.inflight())
+            body = wire.build_error_response("LIMIT", "server busy")
+            self._send_unary_resp(conn, f, conn_lock, body)
+            return
+        # 提交 executor 异步执行；executor 在 shutdown 时关闭，关闭后 submit 抛 RuntimeError，
+        # 兜底释放 inflight 并回 NETWORK。
+        try:
+            ex = self._get_executor()
+            ex.submit(self._handle_unary_async, conn, f, conn_lock)
+        except RuntimeError:
+            self._release_inflight()
+            body = wire.build_error_response("NETWORK", "server shutting down")
+            self._send_unary_resp(conn, f, conn_lock, body)
+
+    def _handle_unary_async(self, conn, f, conn_lock):
+        """worker 线程执行：解析→限流→handler→写回。
+        inflight 释放时机（批次 6⑧ 核验要点）：进入内层 handler 线程后，
+        inflight 在 handler 真正结束（正常返回/异常/超时后跑完）时由内层 finally 释放——
+        这样慢 handler 超时后即便响应已回写，其占用的 inflight 仍可见，背压不会低估真实在途工作，
+        孤儿线程不会无上限累积。早退路径（解析失败/限流命中/无 handler）不进内层线程，
+        由外层 finally 兜底释放。released 标志避免 double-release。
+        handler 超时：主逻辑用 Event.wait 判超时，超时回 TIMEOUT，
+        handler 线程仍跑完（Python 无法强杀）。"""
+        start = time.time()
+        metrics.server_request_start()
+        svc = "unknown"
+        mth = "unknown"
+        result = "error"
+        # 共享释放标志：用 list 做可变容器（threading.local 线程隔离不适用，需主线程与 worker 共享）。
+        released = [False]
+        rel_lock = threading.Lock()
+        handler_started = False
+
+        def _release_once():
+            with rel_lock:
+                if released[0]:
+                    return
+                released[0] = True
+            self._release_inflight()
+
+        try:
+            try:
+                parsed = wire.parse_request(f.body)
+                svc = parsed.service_key
+                mth = parsed.method_name
+            except Exception as e:
+                result = "error"
+                body = wire.build_error_response("BAD_REQUEST", "parse request: " + str(e))
+                self._send_unary_resp(conn, f, conn_lock, body)
+                return
+            # 限流：命中回 LIMIT，不进 handler
+            if self._rate_limiter is not None and \
+                    not self._rate_limiter.try_acquire(parsed.service_key, 1):
+                metrics.ratelimit_decision(parsed.service_key, "limit")
+                result = "error"
+                body = wire.build_error_response(
+                    "LIMIT", "rate limit exceeded for " + parsed.service_key)
+                self._send_unary_resp(conn, f, conn_lock, body)
+                return
+            metrics.ratelimit_decision(parsed.service_key, "allow")
+            with self._lock:
+                h = self._handlers.get(parsed.service_key + "#" + parsed.method_name)
+            if h is None:
+                result = "error"
+                body = wire.build_error_response(
+                    "BAD_REQUEST", f"no method {parsed.method_name} on {parsed.service_key}")
+                self._send_unary_resp(conn, f, conn_lock, body)
+                return
+            # 跑 handler，带超时。handler 完成收正常响应；超时回 TIMEOUT。
+            # inflight 在内层线程真正结束时释放（含超时后 handler 仍跑完的情况）。
+            box = {}  # {"value":..} 或 {"err":..}
+            done = threading.Event()
+
+            def _run():
+                try:
+                    box["value"] = h.handle(parsed.param_types, parsed.param_bytes)
+                except Exception as e:
+                    box["err"] = e
+                    self._log("warn", "rpc handler panic", requestId=f.request_id,
+                              panic=str(e))
+                finally:
+                    _release_once()  # handler 真正结束（含超时后跑完）才释放 inflight
+                done.set()
+
+            worker = threading.Thread(target=_run, daemon=True)
+            handler_started = True
+            worker.start()
+            timed_out = False
+            if self._handler_timeout > 0:
+                timed_out = not done.wait(self._handler_timeout)
+            else:
+                done.wait()
+            if timed_out:
+                result = "error"
+                self._log("warn", "rpc handler timeout", service=svc, method=mth,
+                          timeout=self._handler_timeout)
+                body = wire.build_error_response(
+                    "TIMEOUT", f"handler timeout after {self._handler_timeout}s")
+            elif "err" in box:
+                result = "error"
+                body = wire.build_error_response("UNKNOWN", str(box["err"]))
+            else:
+                body = wire.build_response(box.get("value"))
+            self._send_unary_resp(conn, f, conn_lock, body)
+        finally:
+            metrics.server_request_done(svc, mth, result, start)
+            metrics.server_request_end()
+            # 兜底：仅早退路径（未进内层线程）在此释放；进入内层线程的由 _run 的 finally 释放。
+            if not handler_started:
+                _release_once()
+
+    def _handle_stream_open(self, conn, f, conn_lock, bidi_streams, bidi_lock):
+        try:
+            parsed = wire.parse_request(f.body)
+        except Exception as e:
+            sender = self._make_sender(conn, f, conn_lock)
+            sender.error("parse: " + str(e))
+            return
+        key = parsed.service_key + "#" + parsed.method_name
+        if self._rate_limiter is not None and \
+                not self._rate_limiter.try_acquire(parsed.service_key, 1):
+            sender = self._make_sender(conn, f, conn_lock)
+            sender.error("LIMIT: rate limited for " + parsed.service_key)
+            return
+        with self._lock:
+            bidi_h = self._bidi_handlers.get(key)
+            stream_h = self._stream_handlers.get(key)
+        if bidi_h is not None:
+            self._run_bidi(conn, f, conn_lock, bidi_streams, bidi_lock, parsed, bidi_h)
+            return
+        if stream_h is not None:
+            self._run_server_stream(conn, f, conn_lock, parsed, stream_h)
+            return
+        sender = self._make_sender(conn, f, conn_lock)
+        sender.error("BAD_REQUEST: no method " + parsed.method_name +
+                     " on " + parsed.service_key)
+
+    def _make_sender(self, conn, f, conn_lock):
+        return StreamSender(conn, f.stream_id, f.request_id,
+                            f.consistency_level, conn_lock)
+
+    def _run_server_stream(self, conn, f, conn_lock, parsed, stream_h):
+        sender = self._make_sender(conn, f, conn_lock)
+        start = time.time()
+        metrics.server_request_start()
+        result = "success"
+        try:
+            try:
+                stream_h.handle(parsed.param_types, parsed.param_bytes, sender)
+            except StreamClosedError:
+                result = "error"
+            except Exception as e:
+                result = "error"
+                sender.error(e)
+        finally:
+            metrics.server_request_done(parsed.service_key, parsed.method_name,
+                                         result, start)
+            metrics.server_request_end()
+
+    def _run_bidi(self, conn, f, conn_lock, bidi_streams, bidi_lock, parsed, bidi_h):
+        recv = BidiReceiver(bidi_h.new_client_message)
+        with bidi_lock:
+            bidi_streams[f.stream_id] = recv
+        sender = self._make_sender(conn, f, conn_lock)
+        start = time.time()
+        metrics.server_request_start()
+        result_box = ["success"]
+
+        def _worker():
+            try:
+                bidi_h.handle(recv, sender)
+            except StreamClosedError:
+                result_box[0] = "error"
+            except Exception as e:
+                result_box[0] = "error"
+                try:
+                    sender.error(e)
+                except Exception:
+                    pass
+            finally:
+                with bidi_lock:
+                    bidi_streams.pop(f.stream_id, None)
+                recv._close()
+                metrics.server_request_done(parsed.service_key,
+                                             parsed.method_name, result_box[0], start)
+                metrics.server_request_end()
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _deliver_bidi_data(self, f, bidi_streams, bidi_lock):
+        with bidi_lock:
+            recv = bidi_streams.get(f.stream_id)
+        if recv is None:
+            return
+        try:
+            msg = recv._new_msg()
+            msg.ParseFromString(f.body)
+        except Exception:
+            return
+        recv._deliver(msg)
+
+    def _close_bidi_recv(self, f, bidi_streams, bidi_lock):
+        with bidi_lock:
+            recv = bidi_streams.get(f.stream_id)
+        if recv is None:
+            return
+        recv._close()

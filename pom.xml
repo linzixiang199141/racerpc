@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>com.jd.middleware</groupId>
+    <artifactId>racerpc-parent</artifactId>
+    <version>1.0-SNAPSHOT</version>
+    <packaging>pom</packaging>
+    <name>RaceRPC（飞驿）</name>
+
+    <modules>
+        <module>racerpc-bom</module>
+        <module>racerpc-protocol</module>
+        <module>racerpc-java</module>
+        <module>racerpc-transport-native</module>
+        <module>racerpc-transport-grpc</module>
+        <module>racerpc-transport-thrift</module>
+        <module>racerpc-registry-api</module>
+        <module>racerpc-registry-nacos</module>
+        <module>racerpc-config-api</module>
+        <module>racerpc-config-nacos</module>
+        <module>racerpc-config-apollo</module>
+        <module>racerpc-governance</module>
+        <module>racerpc-governance-sentinel</module>
+        <module>racerpc-observability</module>
+        <module>racerpc-codegen</module>
+        <module>racerpc-codegen-maven-plugin</module>
+        <module>racerpc-spring-boot-starter</module>
+        <module>racerpc-example</module>
+    </modules>
+
+    <properties>
+        <maven.compiler.source>8</maven.compiler.source>
+        <maven.compiler.target>8</maven.compiler.target>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
+
+        <!-- dependency versions managed by racerpc-bom -->
+        <spring.boot.version>2.7.18</spring.boot.version>
+        <netty.version>4.1.108.Final</netty.version>
+        <grpc.version>1.65.1</grpc.version>
+        <protobuf.version>3.25.5</protobuf.version>
+        <nacos.version>2.3.2</nacos.version>
+        <apollo.version>2.3.0</apollo.version>
+        <slf4j.version>1.7.36</slf4j.version>
+        <logback.version>1.2.13</logback.version>
+        <junit.version>4.13.2</junit.version>
+        <hessian.version>4.0.66</hessian.version>
+        <gson.version>2.10.1</gson.version>
+        <skywalking.version>8.16.0</skywalking.version>
+        <prometheus.version>0.16.0</prometheus.version>
+    </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>com.jd.middleware</groupId>
+                <artifactId>racerpc-bom</artifactId>
+                <version>${project.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-api</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>junit</groupId>
+            <artifactId>junit</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <pluginManagement>
+            <plugins>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-compiler-plugin</artifactId>
+                    <version>3.11.0</version>
+                    <configuration>
+                        <source>8</source>
+                        <target>8</target>
+                        <encoding>UTF-8</encoding>
+                    </configuration>
+                </plugin>
+            </plugins>
+        </pluginManagement>
+    </build>
+
+    <profiles>
+        <!-- JDK 升级预留：切到 17 时启用此 profile -->
+        <profile>
+            <id>jdk17</id>
+            <properties>
+                <maven.compiler.source>17</maven.compiler.source>
+                <maven.compiler.target>17</maven.compiler.target>
+            </properties>
+        </profile>
+    </profiles>
+</project>

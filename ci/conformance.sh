@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# ci/conformance.sh — 跨语言 conformance 一键编排
+#
+# 顺序：
+#   1. Go：构建 conformance 二进制到 racerpc-go/build/racerpc-conformance
+#   2. Node：npm install protobufjs
+#   3. Python：建 venv 并装 protobuf
+#   4. 各语言单测（Go / Node / Python）—— 保证语言内自洽
+#   5. Java：mvn test（racerpc-example 跑跨语言 conformance + racerpc-protocol 跑 golden hex）
+#
+# 任一步失败立即退出（set -euo pipefail）。
+# 可重入：Go 二进制与依赖增量构建。
+#
+# 用法：
+#   ./ci/conformance.sh                # 全量
+#   ./ci/conformance.sh --skip-unit    # 跳过语言内单测，只跑跨语言 conformance
+#   ./ci/conformance.sh --java-only    # 仅跑 Java mvn test（假定前三步产物已就绪）
+
+set -euo pipefail
+
+# ---------- 路径 ----------
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$ROOT"
+
+RUN_UNIT=1
+JAVA_ONLY=0
+for arg in "$@"; do
+  case "$arg" in
+    --skip-unit) RUN_UNIT=0 ;;
+    --java-only) JAVA_ONLY=1; RUN_UNIT=0 ;;
+    -h|--help)
+      sed -n '2,20p' "$0"; exit 0 ;;
+    *) echo "unknown arg: $arg" >&2; exit 2 ;;
+  esac
+done
+
+log() { printf '\033[1;34m[ci]\033[0m %s\n' "$*"; }
+fail() { printf '\033[1;31m[ci][FAIL]\033[0m %s\n' "$*" >&2; exit 1; }
+
+require() { command -v "$1" >/dev/null 2>&1 || fail "missing required tool: $1"; }
+require java
+require mvn
+require go
+require node
+require python3
+
+# ---------- 1. Go conformance 二进制 ----------
+build_go_conformance() {
+  log "building Go conformance binary"
+  mkdir -p racerpc-go/build
+  ( cd racerpc-go && go build -o build/racerpc-conformance ./cmd/conformance )
+  test -x racerpc-go/build/racerpc-conformance || fail "Go conformance binary not produced"
+  log "  -> racerpc-go/build/racerpc-conformance"
+}
+
+# ---------- 2. Node 依赖 ----------
+setup_node() {
+  log "ensuring node dependencies (protobufjs)"
+  ( cd racerpc-node && npm install --no-audit --no-fund >/dev/null )
+  test -d racerpc-node/node_modules/protobufjs || fail "protobufjs not installed"
+  log "  -> racerpc-node/node_modules ready"
+}
+
+# ---------- 3. Python venv ----------
+setup_python() {
+  log "ensuring python venv"
+  if [ ! -x racerpc-python/.venv/bin/python ]; then
+    python3 -m venv racerpc-python/.venv
+  fi
+  racerpc-python/.venv/bin/python -m pip install -q --upgrade pip >/dev/null 2>&1 || true
+  racerpc-python/.venv/bin/python -m pip install -q protobuf pytest prometheus_client >/dev/null
+  racerpc-python/.venv/bin/python -c 'import google.protobuf' || fail "protobuf import failed"
+  log "  -> racerpc-python/.venv ready"
+}
+
+# ---------- 4. 语言内单测 ----------
+run_go_unit() {
+  log "go test ./... (racerpc-go)"
+  ( cd racerpc-go && go test ./... )
+}
+
+run_node_unit() {
+  log "node --test (racerpc-node)"
+  ( cd racerpc-node && npm test )
+}
+
+run_python_unit() {
+  log "pytest (racerpc-python)"
+  ( cd racerpc-python && .venv/bin/python -m pytest -q tests/ )
+}
+
+# ---------- 5. Java mvn test（含跨语言 conformance） ----------
+run_java() {
+  log "mvn test (full reactor, surefire)"
+  # -am 拉起 racerpc-example 依赖的子模块；-Dsurefire.failIfNoSpecifiedTests=false
+  # 防止某些子模块无匹配测试时报错；rpc.project.root 由 racerpc-example surefire 默认注入，
+  # 这里显式再传一次保险。
+  mvn -q -am test \
+      -Drpc.project.root="$ROOT" \
+      -Dsurefire.failIfNoSpecifiedTests=false
+}
+
+# ---------- 编排 ----------
+if [ "$JAVA_ONLY" -eq 1 ]; then
+  log "java-only mode: skipping build/unit, assuming artifacts ready"
+  test -x racerpc-go/build/racerpc-conformance || fail "racerpc-go/build/racerpc-conformance missing (run without --java-only first)"
+  test -d racerpc-node/node_modules/protobufjs || fail "racerpc-node deps missing"
+  test -x racerpc-python/.venv/bin/python || fail "racerpc-python venv missing"
+  run_java
+  log "DONE (java-only)"
+  exit 0
+fi
+
+build_go_conformance
+setup_node
+setup_python
+
+if [ "$RUN_UNIT" -eq 1 ]; then
+  run_go_unit
+  run_node_unit
+  run_python_unit
+fi
+
+run_java
+log "DONE: all conformance stages passed"

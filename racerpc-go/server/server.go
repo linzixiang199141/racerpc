@@ -1,0 +1,535 @@
+// Package server 提供 Go 侧 unary RPC 服务端，与 Java native 协议栈互通。
+package server
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/jd-middleware/racerpc-go/frame"
+	"github.com/jd-middleware/racerpc-go/metrics"
+	"github.com/jd-middleware/racerpc-go/wire"
+	"google.golang.org/protobuf/proto"
+)
+
+// Handler 处理一个 unary 请求。args 为已解析的参数字节列表（每个对应 ParamTypes[i]），
+// 返回业务响应消息（proto.Message）或 error。
+type Handler func(paramTypes []string, paramBytes [][]byte) (proto.Message, error)
+
+// RateLimiter Provider 端限流接口，与 governance.TokenBucketRateLimiter 兼容。
+// 限流命中时 Provider 直接回写 LIMIT 错误响应，不进入 handler。
+type RateLimiter interface {
+	TryAcquire(key string, permits int) bool
+}
+
+// defaultMaxInflight 默认 inflight 并发上限。背压端到端生效的前置（批次 6⑧）。
+// <=0 表示不限；显式 SetMaxInflight 可覆盖。
+const defaultMaxInflight = 1024
+
+// defaultHandlerTimeout 默认 server 侧 handler 超时，对齐 client DefaultCallTimeout。
+var defaultHandlerTimeout = 10 * time.Second
+
+// Server 监听 TCP，按 serviceKey#methodName 路由到注册的 Handler。
+type Server struct {
+	addr           string
+	ln             net.Listener
+	mu             sync.RWMutex
+	handlers       map[string]Handler
+	streamHandlers map[string]StreamHandler
+	bidiHandlers   map[string]BidiStreamHandler
+	bidiStreams    map[int32]*BidiReceiver
+	rateLimiter    RateLimiter
+	// 背压：inflight 上限保护。maxInflight<=0 表示不限；inflightSem 为带缓冲 channel 作 semaphore。
+	maxInflight   int
+	inflightSem   chan struct{}
+	inflightCnt   int64
+	handlerTimeout time.Duration
+	// 优雅停机
+	draining   bool
+	drainCond  *sync.Cond
+	drainMu    sync.Mutex
+	closed     bool
+	logger     *slog.Logger
+	// 活跃连接集合（供 DisconnectAll 测试/运维用：强制断开所有 client）
+	conns map[net.Conn]*connState
+}
+
+// connState 每连接状态：writeMu 串行化所有 conn.Write（异步 handler 并发回写不交错帧字节）。
+type connState struct {
+	writeMu sync.Mutex
+}
+
+// New 在 addr 上创建服务端（未监听，调 Start 开始）。
+func New(addr string) *Server {
+	s := &Server{
+		addr:           addr,
+		handlers:       map[string]Handler{},
+		streamHandlers: map[string]StreamHandler{},
+		bidiHandlers:   map[string]BidiStreamHandler{},
+		bidiStreams:    map[int32]*BidiReceiver{},
+		handlerTimeout: defaultHandlerTimeout,
+	}
+	s.drainCond = sync.NewCond(&s.drainMu)
+	s.logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	s.conns = map[net.Conn]*connState{}
+	// 默认开启背压上限（批次 6⑧）：端到端背压生效的前置。
+	s.SetMaxInflight(defaultMaxInflight)
+	return s
+}
+
+// SetHandlerTimeout 设置 server 侧 handler 超时。超时 server 回 TIMEOUT 响应
+// （对齐 Java RpcErrorCode.TIMEOUT 与 client CallCtx 语义），handler 协程仍会跑完
+// （Go 无法强 kill goroutine），inflight 在 handler 真正结束时释放。<=0 表示不限。
+// 必须在 Start 前调用。
+func (s *Server) SetHandlerTimeout(d time.Duration) {
+	s.mu.Lock()
+	s.handlerTimeout = d
+	s.mu.Unlock()
+}
+
+// SetLogger 替换日志器（默认 discard）。Start 前后均可调用。
+func (s *Server) SetLogger(l *slog.Logger) {
+	s.mu.Lock()
+	s.logger = l
+	s.mu.Unlock()
+}
+
+func (s *Server) log() *slog.Logger {
+	s.mu.RLock()
+	l := s.logger
+	s.mu.RUnlock()
+	return l
+}
+
+// SetMaxInflight 设置 Provider 端 inflight 并发上限（<=0 表示不限）。
+// 必须在 Start 前调用。溢出时新请求回写 "LIMIT: server busy"。
+func (s *Server) SetMaxInflight(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.maxInflight = n
+	if n > 0 {
+		s.inflightSem = make(chan struct{}, n)
+	}
+}
+
+// InFlight 返回当前在途请求数（含 unary/stream/bidi）。
+func (s *Server) InFlight() int64 {
+	return atomic.LoadInt64(&s.inflightCnt)
+}
+
+// IsDraining 返回是否处于摘流状态（优雅停机中）。
+func (s *Server) IsDraining() bool {
+	s.drainMu.Lock()
+	defer s.drainMu.Unlock()
+	return s.draining
+}
+
+// markDraining 进入摘流状态：拒新请求。幂等。
+func (s *Server) markDraining() {
+	s.drainMu.Lock()
+	s.draining = true
+	s.drainMu.Unlock()
+}
+
+// acquireInflight 占一个 inflight 额度。draining 或超限时返回 false。
+func (s *Server) acquireInflight() bool {
+	if s.IsDraining() {
+		return false
+	}
+	if s.inflightSem == nil {
+		atomic.AddInt64(&s.inflightCnt, 1)
+		return true
+	}
+	select {
+	case s.inflightSem <- struct{}{}:
+		atomic.AddInt64(&s.inflightCnt, 1)
+		return true
+	default:
+		return false
+	}
+}
+
+// releaseInflight 归还一个 inflight 额度，并在归零时唤醒 drainCond。
+func (s *Server) releaseInflight() {
+	atomic.AddInt64(&s.inflightCnt, -1)
+	if s.inflightSem != nil {
+		<-s.inflightSem
+	}
+	if atomic.LoadInt64(&s.inflightCnt) == 0 {
+		s.drainMu.Lock()
+		s.drainCond.Broadcast()
+		s.drainMu.Unlock()
+	}
+}
+
+// Shutdown 优雅停机：markDraining 拒新请求 → 等 inFlight 归零或超时 → 关 listener。
+// drainTimeout<=0 表示不等在途，立即关。返回是否在超时前归零。
+func (s *Server) Shutdown(ctx context.Context) bool {
+	s.markDraining()
+	s.log().Info("rpc shutdown: draining started", "addr", s.addr, "inflight", s.InFlight())
+	drained := s.waitInflight(ctx)
+	s.mu.Lock()
+	if s.ln != nil && !s.closed {
+		s.ln.Close()
+		s.closed = true
+	}
+	s.mu.Unlock()
+	s.log().Info("rpc shutdown: done", "addr", s.addr, "drained", drained, "inflight", s.InFlight())
+	return drained
+}
+
+// waitInflight 等待 inFlight 归零，超时返回 false。
+func (s *Server) waitInflight(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		// 无超时：直接等
+		s.drainMu.Lock()
+		for atomic.LoadInt64(&s.inflightCnt) > 0 {
+			s.drainCond.Wait()
+		}
+		s.drainMu.Unlock()
+		return true
+	}
+	// 带超时：轮询 + cond，50ms 检查一次 ctx
+	for {
+		if atomic.LoadInt64(&s.inflightCnt) <= 0 {
+			return true
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false
+		}
+		wait := remaining
+		if wait > 50*time.Millisecond {
+			wait = 50 * time.Millisecond
+		}
+		s.drainMu.Lock()
+		if atomic.LoadInt64(&s.inflightCnt) > 0 {
+			s.drainCond.Wait()
+		}
+		s.drainMu.Unlock()
+		if ctx.Err() != nil {
+			return atomic.LoadInt64(&s.inflightCnt) <= 0
+		}
+	}
+}
+
+// Register 注册 serviceKey#methodName 的处理器。
+func (s *Server) Register(serviceKey, methodName string, h Handler) {
+	s.mu.Lock()
+	s.handlers[serviceKey+"#"+methodName] = h
+	s.mu.Unlock()
+}
+
+// SetRateLimiter 设置 Provider 端限流器（按 serviceKey 限流）。nil 表示不限流。
+func (s *Server) SetRateLimiter(rl RateLimiter) {
+	s.mu.Lock()
+	s.rateLimiter = rl
+	s.mu.Unlock()
+}
+
+// Start 开始监听并接受连接。
+func (s *Server) Start() error {
+	ln, err := net.Listen("tcp", s.addr)
+	if err != nil {
+		s.log().Error("rpc listen failed", "addr", s.addr, "err", err)
+		return err
+	}
+	s.ln = ln
+	s.log().Info("rpc listening", "addr", s.Addr())
+	go s.acceptLoop()
+	return nil
+}
+
+// Addr 返回实际监听地址（端口 0 时取内核分配的端口）。
+func (s *Server) Addr() string {
+	if s.ln == nil {
+		return s.addr
+	}
+	return s.ln.Addr().String()
+}
+
+// Stop 停止监听。
+func (s *Server) Stop() {
+	if s.ln != nil {
+		s.ln.Close()
+	}
+}
+
+// DisconnectAll 强制关闭所有活跃 client 连接，用于测试（模拟 server 进程消失触发 client 重连）
+// 或运维强制断连。已关闭的连接安全跳过。
+func (s *Server) DisconnectAll() {
+	s.mu.Lock()
+	conns := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+func (s *Server) acceptLoop() {
+	for {
+		conn, err := s.ln.Accept()
+		if err != nil {
+			return
+		}
+		go s.serve(conn)
+	}
+}
+
+func (s *Server) serve(conn net.Conn) {
+	defer conn.Close()
+	cs := &connState{}
+	s.mu.Lock()
+	s.conns[conn] = cs
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.conns, conn)
+		s.mu.Unlock()
+	}()
+	buf := make([]byte, 0, 4096)
+	tmp := make([]byte, 4096)
+	for {
+		n, err := conn.Read(tmp)
+		if n > 0 {
+			buf = append(buf, tmp[:n]...)
+			for {
+				f, consumed, derr := frame.Decode(buf)
+				if derr == frame.ErrShortRead {
+					break
+				}
+				if derr != nil {
+					return // 协议错误，关连接
+				}
+				buf = buf[consumed:]
+				switch {
+				case f.FrameType == frame.FrameHeartbeatPing:
+					s.writeFrame(conn, cs, frame.Heartbeat(frame.FrameHeartbeatPong, f.RequestID))
+				case f.FrameType == frame.FrameHeartbeatPong:
+					continue
+				case f.FrameType == frame.FrameStreamOpen:
+					// bidi 优先：若 bidiHandlers 命中走 bidi，否则 server-streaming
+					isBidi := false
+					if parsed, err := wire.ParseRequest(f.Body); err == nil {
+						s.mu.RLock()
+						_, isBidi = s.bidiHandlers[parsed.ServiceKey+"#"+parsed.MethodName]
+						s.mu.RUnlock()
+					}
+					if isBidi {
+						s.handleBidiStream(conn, f)
+					} else {
+						s.handleStream(conn, f)
+					}
+				case f.FrameType == frame.FrameStreamData:
+					s.deliverBidiData(conn, f)
+				case f.FrameType == frame.FrameStreamClose:
+					s.closeBidiRecv(f)
+				default:
+					s.dispatchUnary(conn, cs, f)
+				}
+			}
+		}
+		if err != nil {
+			if err != io.EOF {
+				s.log().Warn("rpc conn read error", "addr", conn.RemoteAddr(), "err", err)
+			}
+			return
+		}
+	}
+}
+
+// writeFrame 串行化 conn 写：异步 handler 并发回写时帧字节不交错。
+func (s *Server) writeFrame(conn net.Conn, cs *connState, f *frame.Frame) {
+	cs.writeMu.Lock()
+	defer cs.writeMu.Unlock()
+	_, _ = conn.Write(frame.Encode(f))
+}
+
+// dispatchUnary 在 read loop 线程执行：摘流/背压/限流等快路径判断同步完成并回拒绝响应；
+// 通过后起 goroutine 异步执行 handler（批次 6⑧），让同连接多请求并发、inflight 上限端到端生效。
+func (s *Server) dispatchUnary(conn net.Conn, cs *connState, f *frame.Frame) {
+	if f.FrameType != frame.FrameRequest {
+		return
+	}
+	// 摘流：快路径，不进 handler
+	if s.IsDraining() {
+		s.log().Warn("rpc reject: draining", "requestId", f.RequestID)
+		body, _ := wire.BuildErrorResponse("NETWORK", "server draining")
+		s.writeFrame(conn, cs, &frame.Frame{
+			FrameType:        frame.FrameResponse,
+			SerializeType:    frame.SerializeProtobuf,
+			ConsistencyLevel: f.ConsistencyLevel,
+			RequestID:        f.RequestID,
+			Body:             body,
+		})
+		return
+	}
+	// 背压：快路径
+	if !s.acquireInflight() {
+		s.log().Warn("rpc reject: inflight full", "requestId", f.RequestID, "inflight", s.InFlight())
+		body, _ := wire.BuildErrorResponse("LIMIT", "server busy")
+		s.writeFrame(conn, cs, &frame.Frame{
+			FrameType:        frame.FrameResponse,
+			SerializeType:    frame.SerializeProtobuf,
+			ConsistencyLevel: f.ConsistencyLevel,
+			RequestID:        f.RequestID,
+			Body:             body,
+		})
+		return
+	}
+	go s.handleAsync(conn, cs, f)
+}
+
+// handleAsync 异步执行 unary handler：解析→限流→handler→写回。
+// inflight 释放时机（批次 6⑧ 核验要点）：进入内层 handler goroutine 后，
+// inflight 在 handler 真正结束（正常返回/panic/超时后跑完）时由内层 defer 释放——
+// 这样慢 handler 超时后即便响应已回写，其占用的 inflight 仍可见，背压不会低估真实在途工作，
+// 孤儿 goroutine 不会无上限累积。早退路径（解析失败/限流命中/无 handler）不进 goroutine，
+// 由外层 defer 兜底释放。inflightReleased 标志 + handlerStarted 区分避免 double-release/误释放。
+// handler 超时：select 等 handlerDone 或 timer，超时回 TIMEOUT，handler 协程仍跑完（Go 无法强 kill）。
+// panic recover：handler panic 转 error，不影响连接存活。
+func (s *Server) handleAsync(conn net.Conn, cs *connState, f *frame.Frame) {
+	var inflightReleased int32 // 0=未释放,1=已释放；atomic 防 double-release
+	handlerStarted := false    // 是否进入了内层 handler goroutine
+	releaseInflightOnce := func() {
+		if atomic.CompareAndSwapInt32(&inflightReleased, 0, 1) {
+			s.releaseInflight()
+		}
+	}
+	defer func() {
+		// 兜底：仅早退路径（未进内层 goroutine）在此释放；
+		// 进入内层 goroutine 的由内层 defer 释放，外层不重复释放。
+		if !handlerStarted {
+			releaseInflightOnce()
+		}
+	}()
+	start := time.Now()
+	release := metrics.ServerRequestStart()
+	service := "unknown"
+	method := "unknown"
+	result := "success"
+	defer func() {
+		metrics.ServerRequestDone(service, method, result, start)
+		release()
+		if r := recover(); r != nil {
+			s.log().Warn("rpc handler panic", "requestId", f.RequestID, "panic", r)
+		}
+	}()
+
+	s.mu.RLock()
+	hto := s.handlerTimeout
+	s.mu.RUnlock()
+
+	parsed, err := wire.ParseRequest(f.Body)
+	var respBody []byte
+	if err != nil {
+		result = "error"
+		respBody, _ = wire.BuildErrorResponse("BAD_REQUEST", "parse request: "+err.Error())
+		s.writeFrame(conn, cs, &frame.Frame{
+			FrameType:        frame.FrameResponse,
+			SerializeType:    frame.SerializeProtobuf,
+			ConsistencyLevel: f.ConsistencyLevel,
+			RequestID:        f.RequestID,
+			Body:             respBody,
+		})
+		return
+	}
+	service = parsed.ServiceKey
+	method = parsed.MethodName
+
+	// Provider 端限流：命中回写 LIMIT，不进入 handler
+	s.mu.RLock()
+	rl := s.rateLimiter
+	h, hok := s.handlers[parsed.ServiceKey+"#"+parsed.MethodName]
+	s.mu.RUnlock()
+	if rl != nil && !rl.TryAcquire(parsed.ServiceKey, 1) {
+		metrics.RatelimitDecision(parsed.ServiceKey, "limit")
+		result = "error"
+		body, _ := wire.BuildErrorResponse("LIMIT", "rate limited for "+parsed.ServiceKey)
+		s.writeFrame(conn, cs, &frame.Frame{
+			FrameType:        frame.FrameResponse,
+			SerializeType:    frame.SerializeProtobuf,
+			ConsistencyLevel: f.ConsistencyLevel,
+			RequestID:        f.RequestID,
+			Body:             body,
+		})
+		return
+	}
+	if rl != nil {
+		metrics.RatelimitDecision(parsed.ServiceKey, "allow")
+	}
+	if !hok {
+		result = "error"
+		body, _ := wire.BuildErrorResponse("BAD_REQUEST",
+			fmt.Sprintf("no method %s on %s", parsed.MethodName, parsed.ServiceKey))
+		s.writeFrame(conn, cs, &frame.Frame{
+			FrameType:        frame.FrameResponse,
+			SerializeType:    frame.SerializeProtobuf,
+			ConsistencyLevel: f.ConsistencyLevel,
+			RequestID:        f.RequestID,
+			Body:             body,
+		})
+		return
+	}
+
+	// 跑 handler，带超时。handlerDone 收正常响应；timer 超时回 TIMEOUT。
+	// inflight 在内层 goroutine 真正结束时释放（含超时后 handler 仍跑完的情况）。
+	type handlerResult struct{ value proto.Message; err error }
+	done := make(chan handlerResult, 1)
+	handlerStarted = true
+	go func() {
+		defer releaseInflightOnce() // handler 真正结束（含 panic/超时后跑完）才释放 inflight
+		defer func() {
+			if r := recover(); r != nil {
+				done <- handlerResult{nil, fmt.Errorf("handler panic: %v", r)}
+			}
+		}()
+		v, e := h(parsed.ParamTypes, parsed.ParamBytes)
+		done <- handlerResult{v, e}
+	}()
+
+	var body []byte
+	if hto > 0 {
+		timer := time.NewTimer(hto)
+		select {
+		case r := <-done:
+			timer.Stop()
+			if r.err != nil {
+				result = "error"
+				body, _ = wire.BuildErrorResponse("UNKNOWN", r.err.Error())
+			} else {
+				body, _ = wire.BuildResponse(r.value)
+			}
+		case <-timer.C:
+			result = "error"
+			s.log().Warn("rpc handler timeout", "service", service, "method", method,
+				"requestId", f.RequestID, "timeout", hto)
+			body, _ = wire.BuildErrorResponse("TIMEOUT",
+				fmt.Sprintf("handler timeout after %s", hto))
+		}
+	} else {
+		r := <-done
+		if r.err != nil {
+			result = "error"
+			body, _ = wire.BuildErrorResponse("UNKNOWN", r.err.Error())
+		} else {
+			body, _ = wire.BuildResponse(r.value)
+		}
+	}
+	s.writeFrame(conn, cs, &frame.Frame{
+		FrameType:        frame.FrameResponse,
+		SerializeType:    frame.SerializeProtobuf,
+		ConsistencyLevel: f.ConsistencyLevel,
+		RequestID:        f.RequestID,
+		Body:             body,
+	})
+}

@@ -1,0 +1,21 @@
+rpc:
+  application:
+    name: racerpc-example-provider
+  transport:
+    type: native
+    port: ${DEMO_PROVIDER_PORT:18888}
+  registry:
+    type: static
+  governance:
+    retry: 0
+    timeout-millis: 3000
+    cluster: failfast
+    load-balance: random
+
+spring:
+  main:
+    web-application-type: none
+
+logging:
+  level:
+    com.jd.middleware.rpc.transport.nativec: DEBUG

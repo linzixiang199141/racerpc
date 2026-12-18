@@ -1,0 +1,322 @@
+{
+  "uid": "racerpc-methods",
+  "title": "RaceRPC 方法监控",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "refresh": "5s",
+  "tags": [
+    "racerpc"
+  ],
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "label": "Prometheus",
+        "type": "datasource",
+        "query": "prometheus"
+      },
+      {
+        "name": "instance",
+        "label": "采集实例",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": "label_values(up{job=\"racerpc\"}, instance)",
+        "definition": "label_values(up{job=\"racerpc\"}, instance)",
+        "refresh": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      },
+      {
+        "name": "service",
+        "label": "服务",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": "label_values({__name__=~\"rpc_(server_method_inflight|client_requests_total|server_requests_total)\",job=\"racerpc\",instance=~\"${instance:regex}\"}, service)",
+        "definition": "label_values({__name__=~\"rpc_(server_method_inflight|client_requests_total|server_requests_total)\",job=\"racerpc\",instance=~\"${instance:regex}\"}, service)",
+        "refresh": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      },
+      {
+        "name": "method",
+        "label": "方法",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": "label_values({__name__=~\"rpc_(server_method_inflight|client_requests_total|server_requests_total)\",job=\"racerpc\",instance=~\"${instance:regex}\",service=~\"${service:regex}\"}, method)",
+        "definition": "label_values({__name__=~\"rpc_(server_method_inflight|client_requests_total|server_requests_total)\",job=\"racerpc\",instance=~\"${instance:regex}\",service=~\"${service:regex}\"}, method)",
+        "refresh": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "服务端方法在途请求",
+      "description": "已接纳且仍在排队或执行的 Java unary 请求。",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rpc_server_method_inflight{job=\"racerpc\",instance=~\"${instance:regex}\",service=~\"${service:regex}\",method=~\"${method:regex}\"}",
+          "legendFormat": "{{instance}} · {{service}} · {{method}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "服务端过载拒绝速率",
+      "description": "Java unary 达到实例或方法并发上限、或提交执行器被拒绝时计数。",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance, service, method) (rate(rpc_server_overload_rejections_total{job=\"racerpc\",instance=~\"${instance:regex}\",service=~\"${service:regex}\",method=~\"${method:regex}\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} · {{service}} · {{method}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "业务线程池排队 P99",
+      "description": "从提交任务到工作线程开始执行。尚未出队的请求在开始执行时计入。",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, instance, service, method) (rate(rpc_server_queue_wait_seconds_bucket{job=\"racerpc\",instance=~\"${instance:regex}\",service=~\"${service:regex}\",method=~\"${method:regex}\"}[$__rate_interval])))",
+          "legendFormat": "{{instance}} · {{service}} · {{method}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "服务端处理 P99",
+      "description": "仅计业务线程开始执行后的处理耗时。",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, instance, service, method) (rate(rpc_server_duration_seconds_bucket{job=\"racerpc\",instance=~\"${instance:regex}\",service=~\"${service:regex}\",method=~\"${method:regex}\"}[$__rate_interval])))",
+          "legendFormat": "{{instance}} · {{service}} · {{method}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "客户端调用 P99",
+      "description": "instance 指调用方的采集地址。跨进程观察需要同时抓取调用方。",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, instance, service, method) (rate(rpc_client_duration_seconds_bucket{job=\"racerpc\",instance=~\"${instance:regex}\",service=~\"${service:regex}\",method=~\"${method:regex}\"}[$__rate_interval])))",
+          "legendFormat": "{{instance}} · {{service}} · {{method}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "客户端完成 QPS",
+      "description": "每秒完成的客户端调用次数，包含失败。",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance, service, method) (rate(rpc_client_requests_total{job=\"racerpc\",instance=~\"${instance:regex}\",service=~\"${service:regex}\",method=~\"${method:regex}\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} · {{service}} · {{method}}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "客户端错误率",
+      "description": "失败调用 / 已完成调用。没有调用的时间段留空。",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "((sum by (instance, service, method) (rate(rpc_client_requests_total{job=\"racerpc\",instance=~\"${instance:regex}\",service=~\"${service:regex}\",method=~\"${method:regex}\",result=\"error\"}[$__rate_interval]))) or (0 * sum by (instance, service, method) (rate(rpc_client_requests_total{job=\"racerpc\",instance=~\"${instance:regex}\",service=~\"${service:regex}\",method=~\"${method:regex}\"}[$__rate_interval])))) / (sum by (instance, service, method) (rate(rpc_client_requests_total{job=\"racerpc\",instance=~\"${instance:regex}\",service=~\"${service:regex}\",method=~\"${method:regex}\"}[$__rate_interval])))",
+          "legendFormat": "{{instance}} · {{service}} · {{method}}"
+        }
+      ]
+    }
+  ]
+}

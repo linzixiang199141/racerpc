@@ -1,0 +1,489 @@
+// Package client 提供 Go 侧 unary RPC 客户端，与 Java native 协议栈互通。
+package client
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/jd-middleware/racerpc-go/frame"
+	"github.com/jd-middleware/racerpc-go/metrics"
+	"github.com/jd-middleware/racerpc-go/wire"
+	"google.golang.org/protobuf/proto"
+)
+
+// 默认超时分级。对齐 Java RpcClient：连接建立 + 调用级（读）独立可配。
+const (
+	defaultDialTimeout = 3 * time.Second
+	// defaultCallTimeout 仅作 Call（无 ctx）的兜底，避免无限阻塞；CallCtx 由 ctx 决定。
+	defaultCallTimeout = 10 * time.Second
+)
+
+// Config 客户端配置：分级超时 + 日志 + 自动重连。
+type Config struct {
+	// HeartbeatInterval is the idle time before a probe. Zero defaults to 30s.
+	HeartbeatInterval time.Duration
+	// DisableHeartbeat turns off active probing regardless of HeartbeatInterval.
+	DisableHeartbeat bool
+	// HeartbeatTimeout bounds the write and matching PONG. Zero defaults to 5s.
+	HeartbeatTimeout time.Duration
+	// DialTimeout 建立 TCP 连接的超时。<=0 用默认 3s。
+	DialTimeout time.Duration
+	// DefaultCallTimeout Call（无 ctx）兜底超时。<=0 用默认 10s。
+	DefaultCallTimeout time.Duration
+	// Logger 结构化日志器。nil 用 slog 默认（discard 在测试中由 SetLogger 覆盖）。
+	Logger *slog.Logger
+	// AutoReconnect 连接意外断开后是否自动重连（指数退避）。主动 Close 不触发。
+	AutoReconnect bool
+	// ReconnectInitial 重连初始退避。<=0 用默认 100ms。
+	ReconnectInitial time.Duration
+	// ReconnectMax 重连退避上限。<=0 用默认 30s。
+	ReconnectMax time.Duration
+}
+
+// TimeoutError 调用级超时错误，Code() 对齐 Java RpcErrorCode.TIMEOUT。
+type TimeoutError struct {
+	deadline time.Duration
+}
+
+func (e *TimeoutError) Error() string { return fmt.Sprintf("rpc timeout after %s", e.deadline) }
+func (e *TimeoutError) Code() string  { return "TIMEOUT" }
+
+// 默认重连参数。
+const (
+	defaultReconnectInitial = 100 * time.Millisecond
+	defaultReconnectMax     = 30 * time.Second
+)
+
+// Client 维护到单个服务端的 TCP 长连接，按 requestId 配对请求/响应，按 streamId 路由流帧。
+type Client struct {
+	addr              string
+	conn              net.Conn
+	connMu            sync.RWMutex // 保护 conn 字段的替换（重连时）
+	mu                sync.Mutex
+	nextID            uint64
+	pending           map[int64]chan *frame.Frame
+	pendingMu         sync.Mutex
+	streams           map[int32]*streamState
+	streamMu          sync.RWMutex
+	closed            atomic.Bool
+	dialTimeout       time.Duration
+	callTimeout       time.Duration
+	logger            *slog.Logger
+	heartbeatInterval time.Duration
+	heartbeatTimeout  time.Duration
+	// 自动重连
+	autoReconnect    bool
+	reconnectInitial time.Duration
+	reconnectMax     time.Duration
+	reconnecting     atomic.Bool
+	reconnectStop    chan struct{}
+}
+
+// Dial 建立到 addr 的连接并启动读循环（默认超时）。
+func Dial(addr string) (*Client, error) {
+	return DialWithConfig(addr, Config{})
+}
+
+// DialWithConfig 按配置建立连接。dialTimeout 控制 TCP 建连；超时返回 NETWORK 错误。
+func DialWithConfig(addr string, cfg Config) (*Client, error) {
+	if cfg.HeartbeatInterval < 0 || cfg.HeartbeatTimeout < 0 {
+		return nil, errors.New("heartbeat durations cannot be negative")
+	}
+	if cfg.DisableHeartbeat {
+		cfg.HeartbeatInterval = 0
+	} else if cfg.HeartbeatInterval == 0 {
+		cfg.HeartbeatInterval = 30 * time.Second
+	}
+	if cfg.HeartbeatTimeout == 0 {
+		cfg.HeartbeatTimeout = 5 * time.Second
+	}
+	dialTimeout := cfg.DialTimeout
+	if dialTimeout <= 0 {
+		dialTimeout = defaultDialTimeout
+	}
+	callTimeout := cfg.DefaultCallTimeout
+	if callTimeout <= 0 {
+		callTimeout = defaultCallTimeout
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	reconnectInitial := cfg.ReconnectInitial
+	if reconnectInitial <= 0 {
+		reconnectInitial = defaultReconnectInitial
+	}
+	reconnectMax := cfg.ReconnectMax
+	if reconnectMax <= 0 {
+		reconnectMax = defaultReconnectMax
+	}
+	conn, err := net.DialTimeout("tcp", addr, dialTimeout)
+	if err != nil {
+		logger.Warn("rpc dial failed", "addr", addr, "err", err, "dialTimeout", dialTimeout)
+		return nil, fmt.Errorf("dial %s: %w", addr, err)
+	}
+	c := &Client{
+		heartbeatInterval: cfg.HeartbeatInterval,
+		heartbeatTimeout:  cfg.HeartbeatTimeout,
+		addr:              addr,
+		conn:              conn,
+		pending:           map[int64]chan *frame.Frame{},
+		streams:           map[int32]*streamState{},
+		dialTimeout:       dialTimeout,
+		callTimeout:       callTimeout,
+		logger:            logger,
+		autoReconnect:     cfg.AutoReconnect,
+		reconnectInitial:  reconnectInitial,
+		reconnectMax:      reconnectMax,
+		reconnectStop:     make(chan struct{}),
+	}
+	logger.Info("rpc connected", "addr", addr)
+	go c.readLoop(conn)
+	return c, nil
+}
+
+// SetLogger 替换日志器（测试用：注入 buf handler）。Start 后调用线程安全。
+func (c *Client) SetLogger(l *slog.Logger) {
+	c.mu.Lock()
+	c.logger = l
+	c.mu.Unlock()
+}
+
+// Close 关闭连接。主动 Close 不会触发自动重连。
+func (c *Client) Close() error {
+	if c.closed.Swap(true) {
+		return nil
+	}
+	// 通知重连循环（如有）停止
+	select {
+	case <-c.reconnectStop:
+	default:
+		close(c.reconnectStop)
+	}
+	c.connMu.Lock()
+	conn := c.conn
+	c.conn = nil
+	c.connMu.Unlock()
+	var err error
+	if conn != nil {
+		err = conn.Close()
+	}
+	c.failPending("connection closed")
+	c.mu.Lock()
+	l := c.logger
+	c.mu.Unlock()
+	if l != nil {
+		l.Info("rpc closed", "addr", c.addr)
+	}
+	return err
+}
+
+// IsReconnecting 报告是否处于重连中（读连接已断、正在指数退避重试）。
+func (c *Client) IsReconnecting() bool {
+	return c.reconnecting.Load()
+}
+
+// Call 发起 unary 调用（兜底超时用 Config.DefaultCallTimeout）。等价于 CallCtx(ctx, ...)。
+func (c *Client) Call(serviceKey, methodName string, args []proto.Message, out proto.Message) error {
+	ctx, cancel := context.WithTimeout(context.Background(), c.callTimeout)
+	defer cancel()
+	return c.CallCtx(ctx, serviceKey, methodName, args, out)
+}
+
+// CallCtx 发起带 ctx 的 unary 调用。ctx 超时/取消时返回 *TimeoutError（Code=TIMEOUT），
+// 对齐 Java RpcErrorCode.TIMEOUT，使 consumer 端熔断/重试能区分超时与网络错误。
+func (c *Client) CallCtx(ctx context.Context, serviceKey, methodName string, args []proto.Message, out proto.Message) error {
+	if c.closed.Load() {
+		return errors.New("client closed")
+	}
+	start := time.Now()
+	result := "success"
+	defer func() {
+		metrics.ClientRequestDone(serviceKey, methodName, result, start)
+	}()
+	body, err := wire.BuildRequest(serviceKey, methodName, args)
+	if err != nil {
+		result = "error"
+		return err
+	}
+	id := int64(atomic.AddUint64(&c.nextID, 1))
+	respCh := make(chan *frame.Frame, 1)
+	c.pendingMu.Lock()
+	c.pending[id] = respCh
+	c.pendingMu.Unlock()
+	defer func() {
+		c.pendingMu.Lock()
+		delete(c.pending, id)
+		c.pendingMu.Unlock()
+	}()
+
+	req := &frame.Frame{
+		FrameType:        frame.FrameRequest,
+		Attachments:      map[string]string{"serviceKey": serviceKey, "methodName": methodName},
+		SerializeType:    frame.SerializeProtobuf,
+		ConsistencyLevel: frame.ConsistencyAP,
+		RequestID:        id,
+		Body:             body,
+	}
+	c.connMu.RLock()
+	conn := c.conn
+	c.connMu.RUnlock()
+	if conn == nil {
+		// 重连中：写失败，调用方收到错误（重连成功后恢复）。
+		result = "error"
+		return errors.New("connection unavailable: reconnecting")
+	}
+	c.mu.Lock()
+	err = writeFrame(conn, req)
+	c.mu.Unlock()
+	if err != nil {
+		result = "error"
+		c.logWarn("rpc write failed", "service", serviceKey, "method", methodName, "err", err)
+		return fmt.Errorf("write request: %w", err)
+	}
+
+	// 调用级超时：ctx 控制等待响应。超时返回 TimeoutError，并删除 pending（响应晚到时丢弃）。
+	select {
+	case resp, ok := <-respCh:
+		if !ok {
+			result = "error"
+			return errors.New("request cancelled: connection closed")
+		}
+		parsed, err := wire.ParseResponse(resp.Body)
+		if err != nil {
+			result = "error"
+			return fmt.Errorf("parse response: %w", err)
+		}
+		if parsed.HasError {
+			result = "error"
+			return fmt.Errorf("rpc error: %s: %s", parsed.ErrorCode, parsed.ErrorMessage)
+		}
+		if out != nil && len(parsed.ValueBytes) > 0 {
+			if err := proto.Unmarshal(parsed.ValueBytes, out); err != nil {
+				result = "error"
+				return fmt.Errorf("unmarshal response value: %w", err)
+			}
+		}
+		return nil
+	case <-ctx.Done():
+		result = "timeout"
+		// 取出并关闭 pending channel，防止晚到的响应泄漏；readLoop 派发时若已删除则丢弃。
+		c.pendingMu.Lock()
+		delete(c.pending, id)
+		c.pendingMu.Unlock()
+		elapsed := time.Since(start)
+		c.logWarn("rpc call timeout", "service", serviceKey, "method", methodName,
+			"requestId", id, "elapsed", elapsed)
+		return &TimeoutError{deadline: elapsed}
+	}
+}
+
+func (c *Client) logWarn(msg string, args ...any) {
+	c.mu.Lock()
+	l := c.logger
+	c.mu.Unlock()
+	if l != nil {
+		l.Warn(msg, args...)
+	}
+}
+
+// readLoop 读取当前连接。每个连接一个 readLoop；重连后重启。
+func (c *Client) readLoop(conn net.Conn) {
+	var nonce int64
+	awaitingPong := false
+	var deadline time.Time
+	if c.heartbeatInterval > 0 {
+		deadline = time.Now().Add(c.heartbeatInterval)
+	}
+	buf := make([]byte, 0, 4096)
+	tmp := make([]byte, 4096)
+	for {
+		if !deadline.IsZero() {
+			if !time.Now().Before(deadline) {
+				if awaitingPong {
+					c.onConnLost(conn, false)
+					return
+				}
+				nonce++
+				awaitingPong = true
+				deadline = time.Now().Add(c.heartbeatTimeout)
+				// A frame is one net.Conn.Write. Bound even a blocked writer on this socket.
+				conn.SetWriteDeadline(deadline)
+				if err := writeFrame(conn, frame.Heartbeat(frame.FrameHeartbeatPing, nonce)); err != nil {
+					c.onConnLost(conn, false)
+					return
+				}
+				conn.SetWriteDeadline(time.Time{})
+			}
+			conn.SetReadDeadline(deadline)
+		}
+		n, err := conn.Read(tmp)
+		if n > 0 {
+			buf = append(buf, tmp[:n]...)
+			for {
+				f, consumed, derr := frame.Decode(buf)
+				if derr == frame.ErrShortRead {
+					break
+				}
+				if derr != nil {
+					// 协议错误（magic 不匹配等）：关闭连接
+					c.logWarn("rpc protocol error, closing connection", "addr", c.addr, "err", derr)
+					c.onConnLost(conn, true)
+					return
+				}
+				buf = buf[consumed:]
+				if awaitingPong && f.FrameType == frame.FrameHeartbeatPong && f.RequestID == nonce {
+					awaitingPong = false
+				}
+				if c.heartbeatInterval > 0 && !awaitingPong {
+					deadline = time.Now().Add(c.heartbeatInterval)
+				}
+				c.dispatch(f)
+			}
+		}
+		if err != nil {
+			if timeout, ok := err.(net.Error); ok && timeout.Timeout() && !deadline.IsZero() {
+				continue
+			}
+			if err != io.EOF {
+				c.logWarn("rpc read error, closing connection", "addr", c.addr, "err", err)
+			}
+			c.onConnLost(conn, false)
+			return
+		}
+	}
+}
+
+// onConnLost 处理 readLoop 检测到的连接丢失。
+// 关闭旧连接、置空 c.conn、失败所有在途请求，若开启自动重连则启动重连循环。
+// protocolError=true 表示协议错误（仍走重连，重连后是全新连接，无脏状态）。
+func (c *Client) onConnLost(staleConn net.Conn, protocolError bool) {
+	c.connMu.Lock()
+	// 仅当 c.conn 仍是我们这个旧连接时置空（避免覆盖重连已建的新连接）
+	if c.conn != staleConn {
+		c.connMu.Unlock()
+		return
+	}
+	c.conn = nil
+	c.connMu.Unlock()
+	staleConn.Close()
+	c.failPending("connection closed")
+	if c.closed.Load() || !c.autoReconnect {
+		return
+	}
+	go c.reconnectLoop()
+}
+
+// reconnectLoop 指数退避重连，直到成功或 Close。
+func (c *Client) reconnectLoop() {
+	if !c.reconnecting.CompareAndSwap(false, true) {
+		return // 已有重连循环在跑
+	}
+	backoff := c.reconnectInitial
+	for {
+		if c.closed.Load() {
+			c.reconnecting.Store(false)
+			return
+		}
+		select {
+		case <-c.reconnectStop:
+			c.reconnecting.Store(false)
+			return
+		case <-time.After(backoff):
+		}
+		conn, err := net.DialTimeout("tcp", c.addr, c.dialTimeout)
+		if err != nil {
+			c.logWarn("rpc reconnect failed", "addr", c.addr, "err", err, "backoff", backoff)
+			// 指数退避，封顶 reconnectMax
+			backoff *= 2
+			if backoff > c.reconnectMax {
+				backoff = c.reconnectMax
+			}
+			continue
+		}
+		c.connMu.Lock()
+		if c.closed.Load() {
+			c.connMu.Unlock()
+			conn.Close()
+			c.reconnecting.Store(false)
+			return
+		}
+		c.conn = conn
+		c.connMu.Unlock()
+		c.logWarn("rpc reconnected", "addr", c.addr)
+		c.reconnecting.Store(false)
+		go c.readLoop(conn)
+		return
+	}
+}
+
+func (c *Client) dispatch(f *frame.Frame) {
+	switch f.FrameType {
+	case frame.FrameResponse:
+		c.pendingMu.Lock()
+		ch, ok := c.pending[f.RequestID]
+		if ok {
+			select {
+			case ch <- f:
+			default:
+			}
+		}
+		c.pendingMu.Unlock()
+	case frame.FrameStreamData, frame.FrameStreamClose, frame.FrameStreamRst:
+		c.deliverStreamFrame(f)
+	}
+}
+
+func (c *Client) failPending(reason string) {
+	c.pendingMu.Lock()
+	for id, ch := range c.pending {
+		close(ch)
+		delete(c.pending, id)
+	}
+	c.pendingMu.Unlock()
+	// 通知所有进行中的流：连接关闭
+	c.streamMu.Lock()
+	for _, sh := range c.streams {
+		if sh.bidi {
+			// bidi 流走 chan，无 handler；经 recvErr 通知 Recv 调用方。
+			sh.once.Do(func() {
+				select {
+				case sh.recvErr <- errors.New(reason):
+				default:
+				}
+				close(sh.done)
+			})
+		} else if sh.handler != nil {
+			sh.handler.OnError(errors.New(reason))
+		}
+		sh.finish()
+	}
+	c.streams = map[int32]*streamState{}
+	c.streamMu.Unlock()
+}
+
+func writeFrame(w io.Writer, f *frame.Frame) error {
+	_, err := w.Write(frame.Encode(f))
+	return err
+}
+
+// writeConn 在 c.mu 保护下写一帧到当前连接。重连中（conn==nil）返回错误。
+// 供 stream 路径复用，确保 conn 替换线程安全。
+func (c *Client) writeConn(f *frame.Frame) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.connMu.RLock()
+	conn := c.conn
+	c.connMu.RUnlock()
+	if conn == nil {
+		return errors.New("connection unavailable: reconnecting")
+	}
+	return writeFrame(conn, f)
+}

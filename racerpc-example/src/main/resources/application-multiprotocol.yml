@@ -1,0 +1,14 @@
+rpc:
+  provider:
+    listeners:
+      native: ${rpc.transport.port:18888}
+      grpc-standard: ${DEMO_GRPC_PORT:50051}
+      thrift: ${DEMO_THRIFT_PORT:9090}
+    services:
+      - service-key: default/com.jd.middleware.rpc.example.api.EchoService:1.0.0
+        protocols: [native, grpc-standard, thrift]
+        contracts:
+          grpc-standard:
+            schema: com.jd.demo.api.EchoProto
+      - service-key: default/com.jd.middleware.rpc.example.api.HelloService:1.0.0
+        protocols: [native]

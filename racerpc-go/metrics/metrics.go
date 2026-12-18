@@ -1,0 +1,109 @@
+// Package metrics 提供 Go 侧 Prometheus 指标，命名与标签与 Java/Python/Node 四端一致。
+//
+// 指标：
+//   rpc_server_requests_total{service,method,result}
+//   rpc_server_duration_seconds{service,method}
+//   rpc_server_inflight
+//   rpc_client_requests_total{service,method,result}
+//   rpc_client_duration_seconds{service,method}
+//   rpc_governance_ratelimit_total{service,result}
+//   rpc_governance_circuit_state{service,state}
+package metrics
+
+import (
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+var (
+	serverRequests = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "rpc_server_requests_total",
+		Help: "RPC server requests processed",
+	}, []string{"service", "method", "result"})
+
+	serverDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "rpc_server_duration_seconds",
+		Help:    "RPC server handle duration in seconds",
+		Buckets: prometheus.DefBuckets,
+	}, []string{"service", "method"})
+
+	serverInflight = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "rpc_server_inflight",
+		Help: "RPC server in-flight requests",
+	})
+
+	clientRequests = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "rpc_client_requests_total",
+		Help: "RPC client requests sent",
+	}, []string{"service", "method", "result"})
+
+	clientDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "rpc_client_duration_seconds",
+		Help:    "RPC client invoke duration in seconds",
+		Buckets: prometheus.DefBuckets,
+	}, []string{"service", "method"})
+
+	ratelimitTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "rpc_governance_ratelimit_total",
+		Help: "Rate limiter decisions",
+	}, []string{"service", "result"})
+
+	circuitState = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "rpc_governance_circuit_state",
+		Help: "Circuit breaker state (1 for current state, 0 otherwise)",
+	}, []string{"service", "state"})
+)
+
+var registerOnce sync.Once
+
+// Init 注册所有指标到默认 registry，幂等。
+func Init() {
+	registerOnce.Do(func() {
+		prometheus.MustRegister(serverRequests, serverDuration, serverInflight,
+			clientRequests, clientDuration, ratelimitTotal, circuitState)
+	})
+}
+
+// Handler 返回可挂到 http.Server 的 /metrics 处理器。首次调用自动 Init()。
+func Handler() http.Handler {
+	Init()
+	return promhttp.Handler()
+}
+
+// --- server side ---
+
+// ServerRequestStart 标记一个服务端请求开始，返回 inflight 释放函数 + 起始时间。
+func ServerRequestStart() func() {
+	serverInflight.Inc()
+	return func() { serverInflight.Dec() }
+}
+
+// ServerRequestDone 上报服务端请求结果与耗时。
+func ServerRequestDone(service, method, result string, start time.Time) {
+	serverRequests.WithLabelValues(service, method, result).Inc()
+	serverDuration.WithLabelValues(service, method).Observe(time.Since(start).Seconds())
+}
+
+// --- client side ---
+
+// ClientRequestDone 上报客户端调用结果与耗时。
+func ClientRequestDone(service, method, result string, start time.Time) {
+	clientRequests.WithLabelValues(service, method, result).Inc()
+	clientDuration.WithLabelValues(service, method).Observe(time.Since(start).Seconds())
+}
+
+// --- governance ---
+
+// RatelimitDecision 上报一次限流判定（result = "allow" | "limit"）。
+func RatelimitDecision(service, result string) {
+	ratelimitTotal.WithLabelValues(service, result).Inc()
+}
+
+// CircuitState 上报熔断器状态（state = "closed" | "open" | "half_open"，当前态置 1）。
+func CircuitState(service, state string) {
+	circuitState.WithLabelValues(service, state).Set(1)
+}

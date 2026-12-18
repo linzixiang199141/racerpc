@@ -1,0 +1,20 @@
+syntax = "proto3";
+
+package demo;
+
+option java_package = "com.jd.demo.api";
+option java_outer_classname = "EchoProto";
+option go_package = "github.com/jd-middleware/racerpc-go/demo;demopb";
+
+message EchoReq {
+  string message = 1;
+}
+
+message EchoResp {
+  string message = 1;
+  string from = 2;
+}
+
+service EchoService {
+  rpc Echo(EchoReq) returns (EchoResp);
+}

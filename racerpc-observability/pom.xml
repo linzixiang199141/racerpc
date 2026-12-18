@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent><groupId>com.jd.middleware</groupId><artifactId>racerpc-parent</artifactId><version>1.0-SNAPSHOT</version></parent>
+    <artifactId>racerpc-observability</artifactId>
+    <name>RaceRPC Observability</name>
+    <dependencies>
+        <dependency><groupId>com.jd.middleware</groupId><artifactId>racerpc-protocol</artifactId></dependency>
+        <dependency>
+            <groupId>io.prometheus</groupId>
+            <artifactId>simpleclient</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.prometheus</groupId>
+            <artifactId>simpleclient_httpserver</artifactId>
+        </dependency>
+        <!-- 首版 observability 仅提供 SPI 接口 + noop/default/skywalking(反射) 实现，
+             不在编译期强依赖 SkyWalking toolkit jar，运行期 agent 在场自动接入。
+             TracingClusterInvoker 装饰器放在 racerpc-governance（依赖 core+observability），
+             避免 observability→core 与 core→observability 形成环。 -->
+    </dependencies>
+</project>

@@ -1,0 +1,29 @@
+syntax = "proto3";
+
+package rpc;
+
+option java_package = "com.jd.middleware.rpc.protocol.wire";
+option java_outer_classname = "RpcWireProto";
+option java_multiple_files = false;
+option go_package = "github.com/jd-middleware/racerpc-go/proto/rpc;rpcpb";
+
+// 跨语言控制面请求信封。
+// body 由 frame.serializeType 决定如何编码；跨语言模式下业务参数本身是 protobuf 消息，
+// 每个参数序列化后的字节填入 arguments。parameter_type_names 记录每个参数的 proto 全限定名，
+// 供对端 SDK 还原为对应语言的生成类型。
+message RpcRequestWire {
+  string service_key = 1;
+  string method_name = 2;
+  repeated string parameter_type_names = 3;
+  repeated bytes arguments = 4;
+}
+
+// 跨语言控制面响应信封。value 为业务返回值序列化后的字节，value_type_name 记录其
+// proto 全限定名，供对端 SDK 还原为对应语言的生成类型（响应自描述，consumer 无需预知返回类型）。
+message RpcResponseWire {
+  bool has_error = 1;
+  string error_code = 2;
+  string error_message = 3;
+  bytes value = 4;
+  string value_type_name = 5;
+}

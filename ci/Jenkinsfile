@@ -1,0 +1,31 @@
+// ci/Jenkinsfile — 跨语言 conformance 流水线（JD 内部 Jenkins 用）
+// agent 用带 JDK8/Go/Node/Python 的基础镜像；若公共 agent 缺工具，由 ci/conformance.sh 的 require 自检报错。
+pipeline {
+    agent any
+    options {
+        timeout(time: 30, unit: 'MINUTES')
+        timestamps()
+        ansiColor('xterm')
+    }
+    stages {
+        stage('checkout') {
+            steps { checkout scm }
+        }
+        stage('conformance') {
+            steps {
+                sh '''
+                    chmod +x ci/conformance.sh
+                    ./ci/conformance.sh
+                '''
+            }
+        }
+    }
+    post {
+        always {
+            junit allowEmptyResults: true,
+                testResults: '**/target/surefire-reports/TEST-*.xml'
+            archiveArtifacts artifacts: '**/target/surefire-reports/**',
+                allowEmptyArchive: true
+        }
+    }
+}

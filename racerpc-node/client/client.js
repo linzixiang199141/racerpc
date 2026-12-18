@@ -1,0 +1,338 @@
+'use strict';
+
+// Unary RPC 客户端，与 Java native / Go / Python client 互通。
+// 长连接 + requestId 配对 + 读循环半包累积。
+
+const net = require('node:net');
+const { EventEmitter } = require('node:events');
+
+const { Frame, encode, decode, FRAME_REQUEST, FRAME_RESPONSE,
+  FRAME_HEARTBEAT_PING, FRAME_HEARTBEAT_PONG,
+  FRAME_STREAM_OPEN, FRAME_STREAM_DATA, FRAME_STREAM_CLOSE, FRAME_STREAM_RST,
+  ShortReadError, MagicMismatchError } = require('../frame/frame.js');
+const wire = require('../wire/wire.js');
+const metrics = require('../metrics/metrics.js');
+
+class RpcError extends Error {
+  constructor(code, message) {
+    super('rpc error: ' + code + ': ' + message);
+    this.code = code;
+    this.name = 'RpcError';
+  }
+}
+
+class Client {
+  constructor(addr, opts) {
+    opts = opts || {};
+    this.addr = addr; // [host, port] or {host, port}
+    const connOpts = Array.isArray(addr) ? { host: addr[0], port: addr[1] } : addr;
+    // 结构化日志（批次 6⑩）：默认 no-op，opts.logger 注入 fn(level, msg, fields)。
+    this._log = opts.logger || (() => {});
+    // 自动重连配置
+    this._autoReconnect = !!opts.autoReconnect;
+    this._reconnectInitialMs = opts.reconnectInitialMs || 100;
+    this._reconnectMaxMs = opts.reconnectMaxMs || 30000;
+    this._heartbeatInterval = opts.heartbeatIntervalMs ?? 30000;
+    this._heartbeatTimeout = opts.heartbeatTimeoutMs ?? 5000;
+    for (const [duration, minimum] of [[this._heartbeatInterval, 0], [this._heartbeatTimeout, 1]]) {
+      if (!Number.isInteger(duration) || duration < minimum || duration > 2147483647) {
+        throw new RangeError('invalid heartbeat timer duration');
+      }
+    }
+    this._heartbeatTimer = null;
+    this._probeId = null;
+    this._reconnecting = false;
+    this._reconnectTimer = null;
+    this._nextId = 1n;
+    this._pending = new Map(); // requestId(BigInt) -> {resolve, reject, timer}
+    this._streams = new Map(); // streamId(Number) -> streamState
+    this._buf = Buffer.alloc(0);
+    this._closed = false; // 主动 close 后永久 true，阻止重连
+    this._sock = this._connect(connOpts, this.addr);
+  }
+
+  _connect(connOpts, dialAddr) {
+    const sock = net.connect(connOpts);
+    this._attachSocket(sock, false);
+    sock.once('connect', () => {
+      this._log('info', 'rpc connected', { addr: dialAddr });
+      this._armHeartbeat(sock);
+    });
+    return sock;
+  }
+
+  _attachSocket(sock, connected = true) {
+    if (!connected) sock.once('connect', () => { connected = true; });
+    sock.on('data', chunk => { if (this._sock === sock) this._onData(chunk); });
+    sock.on('error', e => this._log('warn', connected ? 'rpc connection error' : 'rpc dial failed',
+      { addr: this.addr, err: e.message }));
+    sock.once('close', () => {
+      if (this._sock !== sock) return;
+      clearTimeout(this._heartbeatTimer);
+      this._heartbeatTimer = null;
+      this._probeId = null;
+      this._failAll('connection closed');
+    });
+  }
+
+  _armHeartbeat(sock) {
+    if (!this._heartbeatInterval || this._closed || sock.destroyed) return;
+    if (this._heartbeatTimer) {
+      this._heartbeatTimer.refresh();
+      return;
+    }
+    this._heartbeatTimer = setTimeout(() => {
+      if (this._sock !== sock || sock.destroyed) return;
+      this._probeId = this._nextId++;
+      this._heartbeatTimer = setTimeout(() => sock.destroy(new Error('heartbeat timeout')),
+        this._heartbeatTimeout).unref();
+      sock.write(encode(new Frame({ frameType: FRAME_HEARTBEAT_PING, requestId: this._probeId })));
+    }, this._heartbeatInterval).unref();
+  }
+
+  isReconnecting() {
+    return this._reconnecting;
+  }
+
+  // args: array of proto.Message；outCtor: 返回值类型的构造器（用于 new）
+  call(serviceKey, methodName, args, outCtor) {
+    const start = Date.now();
+    let result = 'success';
+    return new Promise((resolve, reject) => {
+      if (this._closed) return reject(new Error('client closed'));
+      const body = wire.buildRequest(serviceKey, methodName, args);
+      const reqId = this._nextId++;
+      const frame = new Frame({ frameType: FRAME_REQUEST, requestId: reqId, body, attachments: { serviceKey, methodName } });
+      const entry = { resolve, reject, timer: null };
+      this._pending.set(reqId, entry);
+      entry.timer = setTimeout(() => {
+        if (this._pending.delete(reqId)) {
+          result = 'error';
+          metrics.clientRequestDone(serviceKey, methodName, result, start);
+          reject(new Error('rpc call timeout'));
+        }
+      }, 10000);
+      if (!this._sock || this._sock.destroyed) {
+        // 重连中：立即失败
+        if (this._pending.delete(reqId)) {
+          if (entry.timer) clearTimeout(entry.timer);
+          result = 'error';
+          metrics.clientRequestDone(serviceKey, methodName, result, start);
+          reject(new Error('connection unavailable: reconnecting'));
+        }
+        return;
+      }
+      this._sock.write(encode(frame));
+    }).then((respFrame) => {
+      const parsed = wire.parseResponse(respFrame.body);
+      if (parsed.hasError) {
+        result = 'error';
+        metrics.clientRequestDone(serviceKey, methodName, result, start);
+        throw new RpcError(parsed.errorCode, parsed.errorMessage);
+      }
+      metrics.clientRequestDone(serviceKey, methodName, result, start);
+      if (outCtor && parsed.valueBytes && parsed.valueBytes.length > 0) {
+        const Type = outCtor.$type || outCtor;
+        const msg = Type.decode(parsed.valueBytes);
+        return msg;
+      }
+      return null;
+    }).catch((e) => {
+      // 网络错误等（result 未必已记），确保 error 路径只记一次
+      if (result !== 'error') {
+        result = 'error';
+        metrics.clientRequestDone(serviceKey, methodName, result, start);
+      }
+      throw e;
+    });
+  }
+
+  close() {
+    this._closed = true; // 阻止重连
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+    this._reconnecting = false;
+    try { if (this._sock) this._sock.destroy(); } catch (_) {}
+  }
+
+  // 发起 bidi/client-streaming 调用。返回 BidiStream。
+  // newMsg: () => Type 用于反序列化入站消息。
+  invokeBidiStream(serviceKey, methodName, args, newMsg) {
+    if (this._closed) return Promise.reject(new Error('client closed'));
+    const body = wire.buildRequest(serviceKey, methodName, args);
+    const reqId = this._nextId++;
+    const streamId = Number(reqId & 0xFFFFFFFFn);
+    const st = { newMsg, queue: [], waiters: [], ended: false };
+    this._streams.set(streamId, st);
+    const openFrame = new Frame({
+      frameType: FRAME_STREAM_OPEN, streamId, requestId: reqId, body,
+    });
+    if (!this._sock || this._sock.destroyed) {
+      this._streams.delete(streamId);
+      return Promise.reject(new Error('connection unavailable: reconnecting'));
+    }
+    this._sock.write(encode(openFrame));
+    const bs = new BidiStream(this, streamId, reqId, st);
+    return Promise.resolve(bs);
+  }
+
+  _onData(chunk) {
+    this._buf = this._buf.length === 0 ? chunk : Buffer.concat([this._buf, chunk]);
+    while (true) {
+      let result;
+      try {
+        result = decode(this._buf);
+      } catch (e) {
+        if (e instanceof ShortReadError) return;
+        if (e instanceof MagicMismatchError) { this._sock.destroy(); return; }
+        this._sock.destroy(); return;
+      }
+      this._buf = this._buf.subarray(result.consumed);
+      const f = result.frame;
+      if (this._probeId !== null && f.frameType === FRAME_HEARTBEAT_PONG && f.requestId === this._probeId) {
+        clearTimeout(this._heartbeatTimer);
+        this._heartbeatTimer = null;
+        this._probeId = null;
+      }
+      if (this._probeId === null) this._armHeartbeat(this._sock);
+      if (f.frameType === FRAME_RESPONSE) {
+        const entry = this._pending.get(f.requestId);
+        if (entry) {
+          this._pending.delete(f.requestId);
+          if (entry.timer) clearTimeout(entry.timer);
+          entry.resolve(f);
+        }
+      } else if (f.frameType === FRAME_STREAM_DATA ||
+                 f.frameType === FRAME_STREAM_CLOSE ||
+                 f.frameType === FRAME_STREAM_RST) {
+        this._deliverStream(f);
+      }
+    }
+  }
+
+  _deliverStream(f) {
+    const st = this._streams.get(Number(f.streamId));
+    if (!st) return;
+    if (f.frameType === FRAME_STREAM_DATA) {
+      let msg;
+      try { msg = st.newMsg().$type.decode(f.body); } catch (_) { return; }
+      if (st.waiters.length) st.waiters.shift()(msg, null);
+      else st.queue.push(msg);
+    } else if (f.frameType === FRAME_STREAM_CLOSE) {
+      st.ended = true;
+      while (st.waiters.length) st.waiters.shift()(null, null);
+    } else if (f.frameType === FRAME_STREAM_RST) {
+      const err = new Error((f.attachments && f.attachments.error) || 'stream reset');
+      st.ended = true;
+      while (st.waiters.length) st.waiters.shift()(null, err);
+    }
+  }
+
+  _failAll(reason) {
+    // 连接丢失：失败所有在途请求与流，不置 _closed（保留以允许重连后继续调用）。
+    for (const [id, entry] of this._pending) {
+      this._pending.delete(id);
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
+    }
+    for (const st of this._streams.values()) {
+      if (st.ended) continue;
+      st.error = new Error(reason);
+      st.ended = true;
+      while (st.waiters.length) st.waiters.shift()(null, st.error);
+    }
+    this._streams.clear();
+    if (this._closed || !this._autoReconnect) return;
+    this._scheduleReconnect();
+  }
+
+  _scheduleReconnect() {
+    if (this._reconnecting || this._closed) return;
+    this._reconnecting = true;
+    let backoff = this._reconnectInitialMs;
+    const attempt = () => {
+      if (this._closed) { this._reconnecting = false; return; }
+      const connOpts = Array.isArray(this.addr)
+        ? { host: this.addr[0], port: this.addr[1] } : this.addr;
+      const sock = net.connect(connOpts);
+      sock.once('connect', () => {
+        if (this._closed) { sock.destroy(); this._reconnecting = false; return; }
+        this._sock = sock;
+        this._buf = Buffer.alloc(0);
+        sock.removeListener('error', retry);
+        this._attachSocket(sock);
+        this._armHeartbeat(sock);
+        this._log('info', 'rpc connected', { addr: this.addr });
+        this._reconnecting = false;
+      });
+      const retry = (e) => {
+        if (this._closed) return;
+        // 连接失败：指数退避重试
+        this._log('warn', 'rpc dial failed',
+          { addr: this.addr, err: String(e && e.message || e) });
+        backoff = Math.min(backoff * 2, this._reconnectMaxMs);
+        this._reconnectTimer = setTimeout(attempt, backoff);
+      };
+      sock.once('error', retry);
+    };
+    this._reconnectTimer = setTimeout(attempt, backoff);
+  }
+}
+
+class BidiStream {
+  constructor(client, streamId, reqId, st) {
+    this._client = client;
+    this._sock = client._sock;
+    this._streamId = streamId;
+    this._reqId = reqId;
+    this._st = st;
+    this._sendClosed = false;
+  }
+
+  send(msg) {
+    if (this._sendClosed) throw new Error('send side closed');
+    const sock = this._sock;
+    if (!sock || sock.destroyed) throw new Error('connection unavailable: reconnecting');
+    const body = msg.$type.encode(msg).finish();
+    const f = new Frame({
+      frameType: FRAME_STREAM_DATA, streamId: this._streamId,
+      requestId: this._reqId, body: Buffer.from(body),
+    });
+    sock.write(encode(f));
+  }
+
+  closeSend() {
+    if (this._sendClosed) return;
+    this._sendClosed = true;
+    const sock = this._sock;
+    if (!sock || sock.destroyed) return;
+    const f = new Frame({
+      frameType: FRAME_STREAM_CLOSE, streamId: this._streamId, requestId: this._reqId,
+    });
+    sock.write(encode(f));
+  }
+
+  // recv 一条入站消息；流结束时 resolve(null)；错误时 reject。
+  recv() {
+    if (this._st.queue.length) return Promise.resolve(this._st.queue.shift());
+    if (this._st.error) return Promise.reject(this._st.error);
+    if (this._st.ended) return Promise.resolve(null);
+    return new Promise((resolve, reject) => this._st.waiters.push((msg, err) => {
+      if (err) reject(err); else resolve(msg);
+    }));
+  }
+
+  close() {
+    this._client._streams.delete(this._streamId);
+    const sock = this._sock;
+    if (!sock || sock.destroyed) return;
+    const f = new Frame({
+      frameType: FRAME_STREAM_RST, streamId: this._streamId, requestId: this._reqId,
+    });
+    try { sock.write(encode(f)); } catch (_) {}
+  }
+}
+
+module.exports = { Client, RpcError, BidiStream };

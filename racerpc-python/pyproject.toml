@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "racerpc-python"
+version = "1.0.0"
+description = "RaceRPC Python SDK for the RACE wire protocol"
+dependencies = ["protobuf>=6.33.1"]
+
+[project.optional-dependencies]
+metrics = ["prometheus-client"]
+
+[tool.setuptools.packages.find]
+include = ["racerpc", "racerpc.*", "rpc"]

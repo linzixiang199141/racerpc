@@ -1,0 +1,162 @@
+'use strict';
+
+// Frame codec：与 Java DefaultFrameCodec / Go frame / Python frame 逐字节一致。
+//
+// 布局（大端，34B 头）：
+//   magic(4) | version(1) | frameType(1) | serializeType(1) | compressType(1)
+//   | consistencyLevel(1) | reserved(1) | streamId(4) | requestId(8)
+//   | sequence(4) | bodyLength(4) | attachLength(4)
+//   | body | attachments
+// magic = 0x52414345 (ASCII "RACE")。
+
+const MAGIC = 0x52414345;
+const VERSION = 1;
+const HEADER_LENGTH = 34;
+
+const FRAME_REQUEST = 1;
+const FRAME_RESPONSE = 2;
+const FRAME_STREAM_OPEN = 3;
+const FRAME_STREAM_DATA = 4;
+const FRAME_STREAM_CLOSE = 5;
+const FRAME_STREAM_RST = 6;
+const FRAME_HEARTBEAT_PING = 7;
+const FRAME_HEARTBEAT_PONG = 8;
+
+const SERIALIZE_PROTOBUF = 1;
+const CONSISTENCY_AP = 1;
+
+// 与 Java/Go/Python 三端 golden hex 同常量
+const GOLDEN_HEX =
+  '52414345010101000100000012341122334455667788000000070000000a0000001468656c6c6f2d626f6479000100077472616365496400000005742d303031';
+
+class Frame {
+  constructor(opts = {}) {
+    this.version = opts.version || VERSION;
+    this.frameType = opts.frameType || FRAME_REQUEST;
+    this.serializeType = opts.serializeType || SERIALIZE_PROTOBUF;
+    this.compressType = opts.compressType || 0;
+    this.consistencyLevel = opts.consistencyLevel || CONSISTENCY_AP;
+    this.streamId = opts.streamId || 0;
+    // requestId 内部统一 BigInt，避免 2^53 以上精度损失
+    this.requestId = opts.requestId !== undefined ? toBigInt(opts.requestId) : 0n;
+    this.sequence = opts.sequence || 0;
+    this.body = opts.body || Buffer.alloc(0);
+    this.attachments = opts.attachments || {};
+  }
+}
+
+function encode(frame) {
+  const body = Buffer.isBuffer(frame.body) ? frame.body : Buffer.from(frame.body);
+  const attachBytes = encodeAttachments(frame.attachments);
+  const header = Buffer.alloc(HEADER_LENGTH);
+  let off = 0;
+  header.writeUInt32BE(MAGIC, off); off += 4;
+  header.writeUInt8(frame.version || VERSION, off); off += 1;
+  header.writeUInt8(frame.frameType, off); off += 1;
+  header.writeUInt8(frame.serializeType, off); off += 1;
+  header.writeUInt8(frame.compressType || 0, off); off += 1;
+  header.writeUInt8(frame.consistencyLevel, off); off += 1;
+  header.writeUInt8(0, off); off += 1; // reserved
+  header.writeUInt32BE(frame.streamId & 0xFFFFFFFF, off); off += 4;
+  // requestId 8B：高32 + 低32，内部统一用 BigInt 处理避免精度损失
+  const reqId = toBigInt(frame.requestId) & 0xFFFFFFFFFFFFFFFFn;
+  header.writeUInt32BE(Number(reqId >> 32n), off); off += 4;
+  header.writeUInt32BE(Number(reqId & 0xFFFFFFFFn), off); off += 4;
+  header.writeInt32BE(frame.sequence & 0xFFFFFFFF, off); off += 4;
+  header.writeUInt32BE(body.length, off); off += 4;
+  header.writeUInt32BE(attachBytes.length, off); off += 4;
+  return Buffer.concat([header, body, attachBytes]);
+}
+
+class ShortReadError extends Error {
+  constructor() { super('short read'); this.name = 'ShortReadError'; }
+}
+class MagicMismatchError extends Error {
+  constructor(got) { super('magic mismatch'); this.name = 'MagicMismatchError'; this.got = got; }
+}
+
+// 从 buf 解码一个完整帧。返回 {frame, consumed}。
+// 半包抛 ShortReadError；magic 不匹配抛 MagicMismatchError。
+function decode(buf) {
+  if (!(buf.length >= HEADER_LENGTH)) throw new ShortReadError();
+  const magic = buf.readUInt32BE(0);
+  if (magic !== MAGIC) throw new MagicMismatchError(magic);
+  let off = 4;
+  const version = buf.readUInt8(off); off += 1;
+  const frameType = buf.readUInt8(off); off += 1;
+  const serializeType = buf.readUInt8(off); off += 1;
+  const compressType = buf.readUInt8(off); off += 1;
+  const consistencyLevel = buf.readUInt8(off); off += 1;
+  off += 1; // reserved
+  const streamId = buf.readUInt32BE(off); off += 4;
+  const reqIdHigh = buf.readUInt32BE(off); off += 4;
+  const reqIdLow = buf.readUInt32BE(off); off += 4;
+  const requestId = BigInt(reqIdHigh) * 0x100000000n + BigInt(reqIdLow);
+  const sequence = buf.readInt32BE(off); off += 4;
+  const bodyLen = buf.readUInt32BE(off); off += 4;
+  const attachLen = buf.readUInt32BE(off); off += 4;
+  const total = HEADER_LENGTH + bodyLen + attachLen;
+  if (buf.length < total) throw new ShortReadError();
+  const body = buf.subarray(HEADER_LENGTH, HEADER_LENGTH + bodyLen);
+  const attachBytes = buf.subarray(HEADER_LENGTH + bodyLen, total);
+  const frame = new Frame({
+    version, frameType, serializeType, compressType, consistencyLevel,
+    streamId, requestId, sequence,
+    body: Buffer.from(body),
+    attachments: decodeAttachments(attachBytes),
+  });
+  return { frame, consumed: total };
+}
+
+function toBigInt(v) {
+  if (typeof v === 'bigint') return v;
+  if (typeof v === 'number') return BigInt(v);
+  if (typeof v === 'string') return v.startsWith('0x') ? BigInt(v) : BigInt(v);
+  return BigInt(0);
+}
+
+function encodeAttachments(m) {
+  const keys = Object.keys(m || {});
+  if (keys.length === 0) return Buffer.alloc(0);
+  const parts = [Buffer.alloc(2)];
+  parts[0].writeUInt16BE(keys.length, 0);
+  for (const k of keys) {
+    const kb = Buffer.from(k, 'utf8');
+    const vb = Buffer.from(String(m[k] || ''), 'utf8');
+    const klen = Buffer.alloc(2);
+    klen.writeUInt16BE(kb.length, 0);
+    const vlen = Buffer.alloc(4);
+    vlen.writeUInt32BE(vb.length, 0);
+    parts.push(klen, kb, vlen, vb);
+  }
+  return Buffer.concat(parts);
+}
+
+function decodeAttachments(b) {
+  const m = {};
+  if (!b || b.length < 2) return m;
+  const count = b.readUInt16BE(0);
+  let off = 2;
+  for (let i = 0; i < count; i++) {
+    if (off + 2 > b.length) break;
+    const klen = b.readUInt16BE(off); off += 2;
+    const k = b.subarray(off, off + klen).toString('utf8'); off += klen;
+    if (off + 4 > b.length) break;
+    const vlen = b.readUInt32BE(off); off += 4;
+    const v = b.subarray(off, off + vlen).toString('utf8'); off += vlen;
+    m[k] = v;
+  }
+  return m;
+}
+
+module.exports = {
+  MAGIC, VERSION, HEADER_LENGTH,
+  FRAME_REQUEST, FRAME_RESPONSE,
+  FRAME_HEARTBEAT_PING, FRAME_HEARTBEAT_PONG,
+  FRAME_STREAM_OPEN, FRAME_STREAM_DATA, FRAME_STREAM_CLOSE, FRAME_STREAM_RST,
+  SERIALIZE_PROTOBUF, CONSISTENCY_AP,
+  GOLDEN_HEX,
+  Frame, encode, decode,
+  ShortReadError, MagicMismatchError,
+  encodeAttachments, decodeAttachments,
+};

@@ -1,0 +1,466 @@
+"""Unary + streaming RPC 客户端，与 Java native / Go / Node 互通。"""
+import math
+import selectors
+import socket
+import time
+import threading
+import struct
+
+from racerpc import frame, wire, metrics
+
+
+class _NullLogger:
+    """默认静默 logger（对齐 Go io.Discard）。注入的 logger 需实现 log(level, msg, **fields)。"""
+
+    def log(self, level, msg, **fields):
+        pass
+
+
+_NULL = _NullLogger()
+
+
+class RpcError(Exception):
+    def __init__(self, code, message):
+        super().__init__(f"rpc error: {code}: {message}")
+        self.code = code
+
+
+class _StreamEOF(Exception):
+    """流正常结束（收到 STREAM_CLOSE）。"""
+
+
+class _StreamState:
+    """readLoop 与 BidiStream 之间的桥接。bidi 模式走 queue，不走回调。"""
+
+    def __init__(self, new_msg):
+        self.new_msg = new_msg
+        self.done = threading.Event()
+        self._once = threading.Lock()
+        self._closed = False
+        self.recv_q = _BidiQueue()
+        self.recv_err = None  # 异常结束时的 error
+
+    def finish(self, err=None):
+        with self._once:
+            if self._closed:
+                return
+            self._closed = True
+            self.recv_err = err
+        self.recv_q.put(_EOF)
+        self.done.set()
+
+    def deliver(self, msg):
+        self.recv_q.put(msg)
+
+
+_EOF = object()
+
+
+class _BidiQueue:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._items = []
+        self._waiters = []
+
+    def put(self, item):
+        with self._lock:
+            if self._waiters:
+                w = self._waiters.pop(0)
+                w["item"] = item
+                w["event"].set()
+            else:
+                self._items.append(item)
+
+    def get(self, timeout):
+        with self._lock:
+            if self._items:
+                return self._items.pop(0)
+            w = {"item": None, "event": threading.Event()}
+            self._waiters.append(w)
+        if timeout is not None:
+            ok = w["event"].wait(timeout)
+            if not ok:
+                with self._lock:
+                    if w in self._waiters:
+                        self._waiters.remove(w)
+                        return None
+                return w["item"]
+        else:
+            w["event"].wait()
+        return w["item"]
+
+
+class BidiStream:
+    """双向流句柄。send 发送业务消息，recv 接收对端推送，close_send 半关闭，
+    close 主动重置流。"""
+
+    def __init__(self, client, stream_id, request_id, state, sock=None):
+        self._client = client
+        self._stream_id = stream_id
+        self._request_id = request_id
+        self._state = state
+        self._sock = sock if sock is not None else client._sock_ref
+        self._send_closed = False
+        self._send_lock = threading.Lock()
+
+    def send(self, msg):
+        with self._send_lock:
+            if self._send_closed:
+                raise RuntimeError("send side already closed")
+            body = msg.SerializeToString()
+        f = frame.Frame(frame_type=frame.FRAME_STREAM_DATA,
+                        serialize_type=frame.SERIALIZE_PROTOBUF,
+                        consistency_level=frame.CONSISTENCY_AP,
+                        stream_id=self._stream_id, request_id=self._request_id,
+                        body=body)
+        with self._client._lock:
+            sock = self._sock
+            if sock is None:
+                raise RpcError("NETWORK", "connection unavailable: reconnecting")
+            sock.sendall(frame.encode(f))
+
+    def close_send(self):
+        with self._send_lock:
+            if self._send_closed:
+                return
+            self._send_closed = True
+        f = frame.Frame(frame_type=frame.FRAME_STREAM_CLOSE,
+                        serialize_type=frame.SERIALIZE_PROTOBUF,
+                        consistency_level=frame.CONSISTENCY_AP,
+                        stream_id=self._stream_id, request_id=self._request_id)
+        with self._client._lock:
+            sock = self._sock
+            if sock is None:
+                raise RpcError("NETWORK", "connection unavailable: reconnecting")
+            sock.sendall(frame.encode(f))
+
+    def recv(self, timeout=None):
+        """返回 proto.Message；流正常结束返回 None；异常抛 RpcError。"""
+        item = self._state.recv_q.get(timeout)
+        if item is _EOF:
+            if self._state.recv_err is not None:
+                raise self._state.recv_err
+            return None
+        return item
+
+    def close(self):
+        self._state.finish(RpcError("RST", "client closed stream"))
+        f = frame.Frame(frame_type=frame.FRAME_STREAM_RST,
+                        serialize_type=frame.SERIALIZE_PROTOBUF,
+                        consistency_level=frame.CONSISTENCY_AP,
+                        stream_id=self._stream_id, request_id=self._request_id)
+        try:
+            with self._client._lock:
+                sock = self._sock
+                if sock is not None:
+                    sock.sendall(frame.encode(f))
+        except OSError:
+            pass
+        self._client._unregister_stream(self._stream_id)
+
+
+DEFAULT_HEARTBEAT_INTERVAL = 30.0
+DEFAULT_HEARTBEAT_TIMEOUT = 5.0
+
+
+class Client:
+    def __init__(self, addr, auto_reconnect=False, reconnect_initial=0.1,
+                 reconnect_max=30.0, dial_timeout=3.0, logger=None,
+                 heartbeat_interval=DEFAULT_HEARTBEAT_INTERVAL, heartbeat_timeout=DEFAULT_HEARTBEAT_TIMEOUT):
+        """addr: (host, port)；auto_reconnect: 连接意外断开后指数退避重连。"""
+        if (not math.isfinite(heartbeat_interval) or heartbeat_interval < 0
+                or not math.isfinite(heartbeat_timeout) or heartbeat_timeout <= 0):
+            raise ValueError("heartbeat requires finite interval >= 0 and timeout > 0 (seconds)")
+        self._heartbeat_interval = heartbeat_interval
+        self._heartbeat_timeout = heartbeat_timeout
+        self.addr = addr
+        self._logger = logger if logger is not None else _NULL
+        try:
+            self._sock = socket.create_connection(addr, timeout=dial_timeout)
+        except OSError as e:
+            self._log("warn", "rpc dial failed", addr=addr, err=str(e),
+                      dialTimeout=dial_timeout)
+            raise
+        self._sock.settimeout(None)
+        self._log("info", "rpc connected", addr=addr)
+        self._conn_lock = threading.Lock()
+        self._lock = threading.Lock()
+        self._next_id = 1
+        self._pending = {}
+        self._streams = {}  # stream_id -> _StreamState
+        self._streams_lock = threading.Lock()
+        # 自动重连
+        self._auto_reconnect = auto_reconnect
+        self._reconnect_initial = reconnect_initial
+        self._reconnect_max = reconnect_max
+        self._dial_timeout = dial_timeout
+        self._reconnecting = threading.Event()
+        self._reconnect_lock = threading.Lock()
+        self._stopped = threading.Event()
+        self._reader = threading.Thread(target=self._read_loop, args=(self._sock,), daemon=True)
+        self._reader.start()
+
+    @property
+    def _sock_ref(self):
+        with self._conn_lock:
+            return self._sock
+
+    def is_reconnecting(self):
+        return self._reconnecting.is_set()
+
+    def _log(self, level, msg, **fields):
+        try:
+            self._logger.log(level, msg, **fields)
+        except Exception:
+            pass
+
+    def close(self):
+        self._stopped.set()
+        self._reconnecting.clear()  # 阻止重连循环继续
+        with self._conn_lock:
+            sock = self._sock
+            self._sock = None
+        try:
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                sock.close()
+        except Exception:
+            pass
+
+        self._fail_all("connection closed")
+
+    def call(self, service_key, method_name, args, out=None):
+        """args: list of proto.Message；out: proto.Message 用于接收返回值。"""
+        start = time.time()
+        result = "success"
+        body = wire.build_request(service_key, method_name, args)
+        with self._lock:
+            req_id = self._next_id
+            self._next_id += 1
+            cond = threading.Event()
+            self._pending[req_id] = [None, cond]
+        f = frame.Frame(frame_type=frame.FRAME_REQUEST, request_id=req_id, body=body,
+                        attachments={"serviceKey": service_key, "methodName": method_name})
+        with self._lock:
+            sock = self._sock_ref
+            if sock is None:
+                result = "error"
+                del self._pending[req_id]
+                raise RpcError("NETWORK", "connection unavailable: reconnecting")
+            try:
+                sock.sendall(frame.encode(f))
+            except OSError as exc:
+                self._pending.pop(req_id, None)
+                raise RpcError("NETWORK", "send failed") from exc
+        try:
+            if not cond.wait(timeout=10):
+                result = "error"
+                del self._pending[req_id]
+                raise TimeoutError("rpc call timeout")
+            resp_frame = self._pending.pop(req_id)[0]
+            if resp_frame is None:
+                result = "error"
+                raise RpcError("NETWORK", "connection closed")
+            parsed = wire.parse_response(resp_frame.body)
+            if parsed.has_error:
+                result = "error"
+                raise RpcError(parsed.error_code, parsed.error_message)
+            if out is not None and parsed.value_bytes:
+                out.ParseFromString(parsed.value_bytes)
+            return out
+        finally:
+            metrics.client_request_done(service_key, method_name, result, start)
+
+    def invoke_bidi_stream(self, service_key, method_name, args, new_msg,
+                           timeout_millis=0):
+        """发起 bidi / client-streaming 调用，返回 BidiStream 句柄。
+        new_msg: 工厂，返回用于反序列化对端推送的 proto.Message。
+        timeout_millis: 0 表示不限。"""
+        body = wire.build_request(service_key, method_name, args)
+        with self._lock:
+            req_id = self._next_id
+            self._next_id += 1
+            stream_id = req_id & 0x7FFFFFFF
+        state = _StreamState(new_msg)
+        with self._streams_lock:
+            self._streams[stream_id] = state
+        f = frame.Frame(frame_type=frame.FRAME_STREAM_OPEN,
+                        serialize_type=frame.SERIALIZE_PROTOBUF,
+                        consistency_level=frame.CONSISTENCY_AP,
+                        stream_id=stream_id, request_id=req_id, body=body)
+        with self._lock:
+            sock = self._sock_ref
+            if sock is None:
+                with self._streams_lock:
+                    self._streams.pop(stream_id, None)
+                raise RpcError("NETWORK", "connection unavailable: reconnecting")
+            sock.sendall(frame.encode(f))
+        bs = BidiStream(self, stream_id, req_id, state, sock)
+
+        if timeout_millis > 0:
+            def _watchdog():
+                if state.done.wait(timeout_millis / 1000.0):
+                    return
+                state.finish(RpcError("TIMEOUT", "stream timeout"))
+                bs.close()
+            threading.Thread(target=_watchdog, daemon=True).start()
+
+        # 流结束（done）后清理 map
+        def _cleanup():
+            state.done.wait()
+            self._unregister_stream(stream_id)
+        threading.Thread(target=_cleanup, daemon=True).start()
+
+        return bs
+
+    def _unregister_stream(self, stream_id):
+        with self._streams_lock:
+            self._streams.pop(stream_id, None)
+
+    def _read_loop(self, sock):
+        selector = None
+        watchdog = None
+        nonce = 0
+        next_probe = time.monotonic() + self._heartbeat_interval
+        buf = b""
+        try:
+            if self._heartbeat_interval:
+                selector = selectors.DefaultSelector()
+                selector.register(sock, selectors.EVENT_READ)
+            while not self._stopped.is_set():
+                if selector is not None and watchdog is None:
+                    remaining = next_probe - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        nonce += 1
+                        # The deadline covers waiting for the write lock and sendall too.
+                        watchdog = threading.Timer(self._heartbeat_timeout, self._expire_probe, (sock,))
+                        watchdog.daemon = True
+                        watchdog.start()
+                        ping = frame.Frame(frame_type=frame.FRAME_HEARTBEAT_PING, request_id=nonce)
+                        with self._lock:
+                            sock.sendall(frame.encode(ping))
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                while buf:
+                    try:
+                        f, consumed = frame.decode(buf)
+                    except frame.ShortReadError:
+                        break
+                    buf = buf[consumed:]
+                    if (watchdog is not None and f.frame_type == frame.FRAME_HEARTBEAT_PONG
+                            and f.request_id == nonce):
+                        watchdog.cancel()
+                        watchdog = None
+                    if selector is not None and watchdog is None:
+                        next_probe = time.monotonic() + self._heartbeat_interval
+                    self._dispatch(f)
+        except (OSError, ValueError, frame.MagicMismatchError):
+            pass
+        finally:
+            if watchdog is not None:
+                watchdog.cancel()
+            if selector is not None:
+                selector.close()
+            self._on_conn_lost(sock)
+
+    @staticmethod
+    def _expire_probe(sock):
+        # Always target the probed socket, including during concurrent close/reconnect.
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def _on_conn_lost(self, stale_sock):
+        """read_loop 检测到连接丢失：关闭旧 socket、失败所有在途请求/流，
+        若开启 auto_reconnect 且未 close 则启动重连循环。"""
+        with self._conn_lock:
+            if self._sock is not stale_sock:
+                return
+            self._sock = None
+        try:
+            stale_sock.close()
+        except Exception:
+            pass
+        self._fail_all("connection closed")
+        if self._stopped.is_set() or not self._auto_reconnect:
+            return
+        if self._reconnecting.is_set():
+            return
+        t = threading.Thread(target=self._reconnect_loop, daemon=True)
+        t.start()
+
+    def _reconnect_loop(self):
+        if not self._reconnect_lock.acquire(blocking=False):
+            return  # 已有重连循环在跑
+        self._reconnecting.set()
+        try:
+            backoff = self._reconnect_initial
+            while not self._stopped.is_set():
+                # 退避等待，可被 close 唤醒
+                if self._stopped.wait(backoff):
+                    return
+                try:
+                    sock = socket.create_connection(self.addr, timeout=self._dial_timeout)
+                except OSError:
+                    backoff = min(backoff * 2, self._reconnect_max)
+                    continue
+                sock.settimeout(None)
+                with self._conn_lock:
+                    if self._stopped.is_set():
+                        sock.close()
+                        return
+                    self._sock = sock
+                break
+            else:
+                return
+        finally:
+            self._reconnecting.clear()
+            self._reconnect_lock.release()
+        self._reader = threading.Thread(target=self._read_loop, args=(sock,), daemon=True)
+        self._reader.start()
+
+    def _dispatch(self, f):
+        ft = f.frame_type
+        if ft == frame.FRAME_RESPONSE:
+            entry = self._pending.get(f.request_id)
+            if entry is not None:
+                entry[0] = f
+                entry[1].set()
+            return
+        if ft in (frame.FRAME_STREAM_DATA, frame.FRAME_STREAM_CLOSE, frame.FRAME_STREAM_RST):
+            self._deliver_stream(f)
+
+    def _deliver_stream(self, f):
+        with self._streams_lock:
+            state = self._streams.get(f.stream_id)
+        if state is None:
+            return
+        ft = f.frame_type
+        if ft == frame.FRAME_STREAM_DATA:
+            try:
+                msg = state.new_msg()
+                msg.ParseFromString(f.body)
+            except Exception as e:
+                state.finish(RpcError("PARSE", "unmarshal stream data: " + str(e)))
+                return
+            state.deliver(msg)
+        elif ft == frame.FRAME_STREAM_CLOSE:
+            state.finish(None)
+        elif ft == frame.FRAME_STREAM_RST:
+            msg = (f.attachments or {}).get("error", "stream reset")
+            state.finish(RpcError("RST", msg))
+
+    def _fail_all(self, reason):
+        with self._streams_lock:
+            states = list(self._streams.values())
+        for s in states:
+            s.finish(RpcError("CONN", reason))
+        with self._lock:
+            for req_id, entry in list(self._pending.items()):
+                entry[1].set()

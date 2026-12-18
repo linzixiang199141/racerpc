@@ -1,0 +1,115 @@
+"""ClusterClient 测试：通过 StaticRegistry 发现实例 + 轮询 + 下线剔除。
+对齐 Go client/cluster_test.go。
+"""
+import os
+import sys
+import time
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
+
+from echo_pb2 import EchoReq, EchoResp
+from racerpc import server as srv_mod
+from racerpc.client import RpcError
+from racerpc.registry import StaticRegistry, InstanceInfo, default_register_options
+from racerpc.cluster_client import ClusterClient
+
+SERVICE_KEY = "default/demo.EchoService:1.0.0"
+
+
+def _make_handler(tag):
+    class _H(srv_mod.Handler):
+        def handle(self, param_types, param_bytes):
+            req = EchoReq()
+            req.ParseFromString(param_bytes[0])
+            return EchoResp(message=req.message, **{"from": tag})
+    return _H()
+
+
+class ClusterClientTest(unittest.TestCase):
+    def test_round_robin(self):
+        s1 = srv_mod.Server(("127.0.0.1", 0))
+        s1.register(SERVICE_KEY, "echo", _make_handler("s1"))
+        s1.start()
+        s2 = srv_mod.Server(("127.0.0.1", 0))
+        s2.register(SERVICE_KEY, "echo", _make_handler("s2"))
+        s2.start()
+        try:
+            _, p1 = s1.actual_addr()
+            _, p2 = s2.actual_addr()
+            reg = StaticRegistry()
+            cc = ClusterClient(reg)
+            try:
+                cc.subscribe(SERVICE_KEY)
+                reg.register(InstanceInfo(service_key=SERVICE_KEY, host="127.0.0.1", port=p1))
+                reg.register(InstanceInfo(service_key=SERVICE_KEY, host="127.0.0.1", port=p2))
+
+                got = {}
+                for _ in range(4):
+                    resp = cc.call(SERVICE_KEY, "echo", [EchoReq(message="hi")], EchoResp())
+                    got[getattr(resp, "from")] = got.get(getattr(resp, "from"), 0) + 1
+                self.assertEqual(2, len(got), "expect round-robin to 2 instances, got %s" % got)
+            finally:
+                cc.close()
+                reg.close()
+        finally:
+            s1.stop()
+            s2.stop()
+
+    def test_reconnect_without_registry_change(self):
+        server = srv_mod.Server(("127.0.0.1", 0))
+        server.register(SERVICE_KEY, "echo", _make_handler("s1"))
+        server.start()
+        self.addCleanup(server.stop)
+        reg = StaticRegistry()
+        self.addCleanup(reg.close)
+        client = ClusterClient(reg)
+        self.addCleanup(client.close)
+        client.subscribe(SERVICE_KEY)
+        host, port = server.actual_addr()
+        reg.register(InstanceInfo(service_key=SERVICE_KEY, host=host, port=port))
+
+        def call():
+            return client.call(SERVICE_KEY, "echo", [EchoReq(message="again")], EchoResp())
+
+        self.assertEqual("again", call().message)
+        server.disconnect_all()
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                self.assertEqual("again", call().message)
+                break
+            except (RpcError, OSError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.025)
+
+    def test_removes_down_instance(self):
+        s1 = srv_mod.Server(("127.0.0.1", 0))
+        s1.register(SERVICE_KEY, "echo", _make_handler("s1"))
+        s1.start()
+        try:
+            _, p1 = s1.actual_addr()
+            reg = StaticRegistry()
+            cc = ClusterClient(reg)
+            try:
+                cc.subscribe(SERVICE_KEY)
+                inst = InstanceInfo(service_key=SERVICE_KEY, host="127.0.0.1", port=p1)
+                reg.register(inst)
+
+                resp = cc.call(SERVICE_KEY, "echo", [EchoReq(message="hi")], EchoResp())
+                self.assertEqual("s1", getattr(resp, "from"))
+
+                reg.unregister(inst)
+                with self.assertRaises(Exception):
+                    cc.call(SERVICE_KEY, "echo", [EchoReq(message="hi")], EchoResp())
+            finally:
+                cc.close()
+                reg.close()
+        finally:
+            s1.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()
